@@ -272,6 +272,8 @@ export class ResilientCallTransport {
   private screenSharing = false;
   private currentFacingMode: 'user' | 'environment' = 'user';
   private currentVideoDeviceId = '';
+  private activeCastCleanup: (() => void) | null = null;
+  private preservedMicTracks: MediaStreamTrack[] = [];
 
   private statsTimer: number | null = null;
   private wsUnsub: (() => void) | null = null;
@@ -1117,37 +1119,141 @@ export class ResilientCallTransport {
     return merged;
   }
 
-  async startScreenShare(onBrowserStop: (restoredStream: MediaStream) => void): Promise<MediaStream | null> {
+  private async acquireFullDeviceDisplayStream(includeAudio: boolean): Promise<MediaStream> {
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      throw new Error('Screen sharing is not supported in this browser.');
+      throw new Error('Display capture API is unavailable in this browser.');
     }
 
-    const displayStream = await navigator.mediaDevices.getDisplayMedia({
-      video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
-      audio: false,
-    });
-    const screenTrack = displayStream.getVideoTracks()[0];
-    if (!screenTrack) return null;
+    const attempts: DisplayMediaStreamOptions[] = includeAudio
+      ? [
+          {
+            video: {
+              displaySurface: 'monitor',
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+              frameRate: { ideal: 30 },
+            } as MediaTrackConstraints,
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+            surfaceSwitching: 'include',
+            selfBrowserSurface: 'exclude',
+            systemAudio: 'include',
+            monitorTypeSurfaces: 'include',
+          } as DisplayMediaStreamOptions,
+          {
+            video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+            audio: true,
+          },
+          {
+            video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+            audio: false,
+          },
+          { video: true, audio: false },
+        ]
+      : [
+          {
+            video: {
+              displaySurface: 'monitor',
+              width: { ideal: 1920 },
+              height: { ideal: 1080 },
+              frameRate: { ideal: 30 },
+            } as MediaTrackConstraints,
+            audio: false,
+            surfaceSwitching: 'include',
+            selfBrowserSurface: 'exclude',
+            monitorTypeSurfaces: 'include',
+          } as DisplayMediaStreamOptions,
+          { video: true, audio: false },
+        ];
+
+    let lastErr: unknown = null;
+    for (const constraints of attempts) {
+      try {
+        return await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof Error && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Unable to capture screen');
+  }
+
+  private async applyCastVideoStream(
+    castStream: MediaStream,
+    onBrowserStop: (restoredStream: MediaStream) => void,
+    extraCleanup?: () => void
+  ): Promise<MediaStream | null> {
+    const castVideoTrack = castStream.getVideoTracks()[0];
+    if (!castVideoTrack) return null;
+
+    if (this.activeCastCleanup) {
+      this.activeCastCleanup();
+      this.activeCastCleanup = null;
+    }
 
     const wasCamEnabled =
       !this.camMuted &&
       (this.localStream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled) ?? false);
 
-    // Preserve live microphone audio tracks
-    const audioTracks = this.localStream?.getAudioTracks().filter((t) => t.readyState === 'live') || [];
+    const micTracks =
+      this.preservedMicTracks.filter((t) => t.readyState === 'live').length > 0
+        ? this.preservedMicTracks.filter((t) => t.readyState === 'live')
+        : this.localStream?.getAudioTracks().filter((t) => t.readyState === 'live') || [];
+    this.preservedMicTracks = micTracks;
+
     const oldVideoTracks = this.localStream?.getVideoTracks() || [];
     oldVideoTracks.forEach((t) => {
-      if (t.id !== screenTrack.id) t.stop();
+      if (t.id !== castVideoTrack.id) t.stop();
     });
 
-    const merged = new MediaStream([...audioTracks, screenTrack]);
+    const castAudioTracks = castStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    let outgoingAudioTracks = micTracks;
+    let mixerCtx: AudioContext | null = null;
+    let mixedAudioTrack: MediaStreamTrack | null = null;
+
+    if (castAudioTracks.length > 0) {
+      try {
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (Ctx) {
+          mixerCtx = new Ctx();
+          const dest = mixerCtx.createMediaStreamDestination();
+          if (micTracks.length > 0) {
+            mixerCtx.createMediaStreamSource(new MediaStream(micTracks)).connect(dest);
+          }
+          mixerCtx.createMediaStreamSource(new MediaStream(castAudioTracks)).connect(dest);
+          mixedAudioTrack = dest.stream.getAudioTracks()[0] || null;
+          if (mixedAudioTrack) {
+            outgoingAudioTracks = [mixedAudioTrack];
+            await this.replaceTrackAcrossPeers('audio', mixedAudioTrack);
+          }
+        }
+      } catch {
+        outgoingAudioTracks = micTracks;
+      }
+    }
+
+    const merged = new MediaStream([...outgoingAudioTracks, castVideoTrack]);
     this.localStream = merged;
     this.screenSharing = true;
     this.camMuted = false;
-    await this.replaceTrackAcrossPeers('video', screenTrack);
+    await this.replaceTrackAcrossPeers('video', castVideoTrack);
     this.broadcastMediaState();
 
-    screenTrack.addEventListener('ended', () => {
+    this.activeCastCleanup = () => {
+      castAudioTracks.forEach((t) => t.stop());
+      if (mixedAudioTrack) mixedAudioTrack.stop();
+      if (mixerCtx) void mixerCtx.close().catch(() => {});
+      extraCleanup?.();
+    };
+
+    castVideoTrack.addEventListener('ended', () => {
       void this.stopScreenShare(wasCamEnabled).then((restored) => {
         onBrowserStop(restored);
       });
@@ -1156,8 +1262,124 @@ export class ResilientCallTransport {
     return merged;
   }
 
+  async startScreenShare(
+    onBrowserStop: (restoredStream: MediaStream) => void,
+    opts?: { includeSystemAudio?: boolean }
+  ): Promise<MediaStream | null> {
+    const displayStream = await this.acquireFullDeviceDisplayStream(opts?.includeSystemAudio ?? true);
+    return this.applyCastVideoStream(displayStream, onBrowserStop);
+  }
+
+  async startCanvasCast(
+    canvas: HTMLCanvasElement,
+    onBrowserStop: (restoredStream: MediaStream) => void
+  ): Promise<MediaStream | null> {
+    const captureFn = (
+      canvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
+    ).captureStream;
+    if (typeof captureFn !== 'function') {
+      throw new Error('Live canvas casting is unavailable in this browser.');
+    }
+    const stream = captureFn.call(canvas, 30);
+    return this.applyCastVideoStream(stream, onBrowserStop);
+  }
+
+  async startMediaFileCast(
+    file: File,
+    onBrowserStop: (restoredStream: MediaStream) => void
+  ): Promise<MediaStream | null> {
+    const objectUrl = URL.createObjectURL(file);
+
+    if (file.type.startsWith('image/')) {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Unable to load image for casting'));
+        el.src = objectUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#090d16';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+      }
+      const timer = window.setInterval(() => {
+        if (ctx) {
+          ctx.fillStyle = '#090d16';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+          const w = img.width * scale;
+          const h = img.height * scale;
+          ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+        }
+      }, 250);
+      const stream = canvas.captureStream(15);
+      return this.applyCastVideoStream(stream, onBrowserStop, () => {
+        window.clearInterval(timer);
+        URL.revokeObjectURL(objectUrl);
+      });
+    }
+
+    if (file.type.startsWith('video/')) {
+      const video = document.createElement('video');
+      video.src = objectUrl;
+      video.loop = true;
+      video.playsInline = true;
+      video.muted = true;
+      await video.play();
+      const cap =
+        (
+          video as HTMLVideoElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          }
+        ).captureStream?.() ||
+        (
+          video as HTMLVideoElement & {
+            mozCaptureStream?: () => MediaStream;
+          }
+        ).mozCaptureStream?.();
+
+      if (!cap) {
+        video.pause();
+        URL.revokeObjectURL(objectUrl);
+        throw new Error('Video file capture is not supported by this browser.');
+      }
+
+      return this.applyCastVideoStream(cap, onBrowserStop, () => {
+        video.pause();
+        video.src = '';
+        URL.revokeObjectURL(objectUrl);
+      });
+    }
+
+    URL.revokeObjectURL(objectUrl);
+    throw new Error('Please choose a video or image file to cast.');
+  }
+
   async stopScreenShare(restoreCamera: boolean): Promise<MediaStream> {
-    const audioTracks = this.localStream?.getAudioTracks().filter((t) => t.readyState === 'live') || [];
+    if (this.activeCastCleanup) {
+      this.activeCastCleanup();
+      this.activeCastCleanup = null;
+    }
+
+    const restoredMicTracks =
+      this.preservedMicTracks.filter((t) => t.readyState === 'live').length > 0
+        ? this.preservedMicTracks.filter((t) => t.readyState === 'live')
+        : this.localStream?.getAudioTracks().filter((t) => t.readyState === 'live') || [];
+    this.preservedMicTracks = [];
+
+    if (restoredMicTracks[0]) {
+      restoredMicTracks[0].enabled = !this.micMuted;
+      await this.replaceTrackAcrossPeers('audio', restoredMicTracks[0]);
+    }
+
     const oldVideoTracks = this.localStream?.getVideoTracks() || [];
     oldVideoTracks.forEach((t) => t.stop());
 
@@ -1176,7 +1398,7 @@ export class ResilientCallTransport {
       const camTrack = camStream?.getVideoTracks()[0] || null;
       if (camTrack) {
         this.camMuted = false;
-        const merged = new MediaStream([...audioTracks, camTrack]);
+        const merged = new MediaStream([...restoredMicTracks, camTrack]);
         this.localStream = merged;
         await this.replaceTrackAcrossPeers('video', camTrack);
         this.broadcastMediaState();
@@ -1185,7 +1407,7 @@ export class ResilientCallTransport {
     }
 
     this.camMuted = true;
-    const audioOnly = new MediaStream(audioTracks);
+    const audioOnly = new MediaStream(restoredMicTracks);
     this.localStream = audioOnly;
     await this.replaceTrackAcrossPeers('video', null);
     this.broadcastMediaState();
@@ -1335,10 +1557,87 @@ export class ResilientCallTransport {
         // ignore
       }
     }
+    if (this.activeCastCleanup) {
+      this.activeCastCleanup();
+      this.activeCastCleanup = null;
+    }
+    this.preservedMicTracks.forEach((t) => t.stop());
+    this.preservedMicTracks = [];
     this.peers.clear();
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
     }
     this.localStream = null;
   }
+}
+
+export function isScreenShareApiAvailable(): boolean {
+  return typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getDisplayMedia);
+}
+
+export async function castToExternalDisplay(
+  videoEl?: HTMLVideoElement | null
+): Promise<{ started: boolean; method: 'remote-playback' | 'airplay' | 'presentation' | 'unavailable'; message: string }> {
+  if (videoEl) {
+    const remote = (
+      videoEl as HTMLVideoElement & {
+        remote?: { state?: string; prompt: () => Promise<void> };
+        webkitShowPlaybackTargetPicker?: () => void;
+      }
+    ).remote;
+
+    if (remote && typeof remote.prompt === 'function') {
+      try {
+        await remote.prompt();
+        return {
+          started: true,
+          method: 'remote-playback',
+          message: 'Select a wireless display or Chromecast target.',
+        };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          return { started: false, method: 'remote-playback', message: 'External display selection cancelled.' };
+        }
+      }
+    }
+
+    const airplayFn = (
+      videoEl as HTMLVideoElement & { webkitShowPlaybackTargetPicker?: () => void }
+    ).webkitShowPlaybackTargetPicker;
+    if (typeof airplayFn === 'function') {
+      airplayFn.call(videoEl);
+      return {
+        started: true,
+        method: 'airplay',
+        message: 'Opened AirPlay device picker.',
+      };
+    }
+  }
+
+  const PresentationCtor = (
+    window as unknown as {
+      PresentationRequest?: new (urls: string[]) => { start: () => Promise<unknown> };
+    }
+  ).PresentationRequest;
+  if (typeof PresentationCtor === 'function') {
+    try {
+      const req = new PresentationCtor([window.location.href]);
+      await req.start();
+      return {
+        started: true,
+        method: 'presentation',
+        message: 'Casting session started on external display.',
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return { started: false, method: 'presentation', message: 'Cast picker closed.' };
+      }
+    }
+  }
+
+  return {
+    started: false,
+    method: 'unavailable',
+    message: 'No wireless TV/Chromecast receiver was detected by this browser.',
+  };
 }

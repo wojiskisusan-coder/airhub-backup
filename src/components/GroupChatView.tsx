@@ -30,6 +30,8 @@ import { DecryptedGroupMessage, GroupDoc, UserPublicProfile } from '../types/cha
 import { AirHubThemeId } from '../lib/chatThemes';
 import { formatAppError } from '../lib/firebase';
 import { encodeGifMessage, GifItem, parseGifMessage } from '../lib/gifLibrary';
+import { loadNotificationPrefs } from '../lib/notificationEngine';
+import { playMessageSentChime, unlockAudioEngine } from '../lib/ringtoneEngine';
 import {
   joinPublicCommunity,
   realtimeClient,
@@ -187,6 +189,7 @@ export const GroupChatView: React.FC<GroupChatViewProps> = ({
   const sendGroupText = async (body: string) => {
     const t = body.trim();
     if (!t || sending || !isMember) return false;
+    unlockAudioEngine();
     setSending(true);
     try {
       await sendGroupTextMessage({
@@ -194,6 +197,7 @@ export const GroupChatView: React.FC<GroupChatViewProps> = ({
         sender: currentUser,
         text: t,
       });
+      playMessageSentChime(loadNotificationPrefs(currentUser.uid).soundEnabled);
       return true;
     } catch (err) {
       toast.error(formatAppError(err, 'Unable to send message'));
@@ -246,6 +250,7 @@ export const GroupChatView: React.FC<GroupChatViewProps> = ({
         onLocalProgress: onLocalAttachmentProgress,
         onLocalError: onLocalAttachmentError,
       });
+      playMessageSentChime(loadNotificationPrefs(currentUser.uid).soundEnabled);
     } catch (err) {
       toast.error(formatAppError(err, 'Upload failed'));
     } finally {

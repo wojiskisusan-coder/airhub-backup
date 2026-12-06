@@ -1,14 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Cast,
   AlertTriangle,
   Check,
   ChevronDown,
+  Eraser,
+  FileVideo,
   Lock,
   Maximize2,
   Mic,
   MicOff,
   MonitorUp,
+  Pencil,
   Phone,
   PhoneOff,
   Radio,
@@ -16,6 +20,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   SwitchCamera,
+  Tv,
   UserPlus,
   Users,
   Video,
@@ -33,7 +38,9 @@ import {
   UserPublicProfile,
 } from '../types/chat';
 import {
+  castToExternalDisplay,
   enumerateMediaDevices,
+  isScreenShareApiAvailable,
   ResilientCallTransport,
 } from '../lib/callTransport';
 import {
@@ -45,8 +52,13 @@ import {
   NotificationPrefs,
 } from '../lib/notificationEngine';
 import {
+  playCallConnectedTone,
+  playCallEndedTone,
   startIncomingCallRing,
+  startOutgoingRingback,
   stopIncomingCallRing,
+  stopOutgoingRingback,
+  unlockAudioEngine,
 } from '../lib/ringtoneEngine';
 import { AirHubLogo } from './AirHubLogo';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -116,6 +128,7 @@ const RemoteVideoTile: React.FC<RemoteVideoTileProps> = ({
     <div className="relative w-full h-full min-h-[160px] rounded-[28px] overflow-hidden bg-slate-950/75 border border-white/12 shadow-2xl backdrop-blur-md">
       <video
         ref={videoRef}
+        data-remote-cast="true"
         autoPlay
         playsInline
         onLoadedMetadata={() => void videoRef.current?.play().catch(() => {})}
@@ -244,6 +257,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [minimized, setMinimized] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [castOpen, setCastOpen] = useState(false);
+  const [castSourceLabel, setCastSourceLabel] = useState<string>('Screen');
+  const [whiteboardOpen, setWhiteboardOpen] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
   const [relayOnly, setRelayOnly] = useState<boolean>(call.relayOnly);
   const [micMuted, setMicMuted] = useState(false);
@@ -273,9 +289,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   });
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const castFileInputRef = useRef<HTMLInputElement | null>(null);
+  const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const whiteboardDrawingRef = useRef(false);
   const hiddenAudioRefs = useRef<Map<string, HTMLVideoElement>>(new Map());
   const transportRef = useRef<ResilientCallTransport | null>(null);
   const wasCamBeforeShareRef = useRef<boolean>(call.mode === 'video');
+  const wasConnectedRef = useRef(false);
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
 
@@ -318,6 +338,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       preset: activePrefs.ringtonePreset,
       soundEnabled: activePrefs.soundEnabled,
       vibrationEnabled: activePrefs.vibrationEnabled,
+      callMode: call.mode,
       onAutoplayBlocked: (blocked) => {
         if (!cancelled) setRingAutoplayBlocked(blocked);
       },
@@ -337,12 +358,44 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   }, [
     isIncomingRinging,
     call.id,
+    call.mode,
     currentUser.uid,
     ringRetryTick,
     notificationPrefs?.ringtonePreset,
     notificationPrefs?.soundEnabled,
     notificationPrefs?.vibrationEnabled,
   ]);
+
+  useEffect(() => {
+    const activePrefs = notificationPrefs || loadNotificationPrefs(currentUser.uid);
+    const shouldRingback =
+      isOutgoingRinging && remotePeers.every((p) => p.connectionState !== 'connected');
+    if (!shouldRingback) {
+      stopOutgoingRingback();
+      return;
+    }
+    const stop = startOutgoingRingback(activePrefs.soundEnabled);
+    return () => {
+      stop();
+      stopOutgoingRingback();
+    };
+  }, [
+    isOutgoingRinging,
+    remotePeers,
+    currentUser.uid,
+    notificationPrefs?.soundEnabled,
+  ]);
+
+  useEffect(() => {
+    const connectedNow =
+      call.status === 'active' &&
+      remotePeers.some((p) => p.connectionState === 'connected' || p.stream.getTracks().length > 0);
+    if (connectedNow && !wasConnectedRef.current) {
+      wasConnectedRef.current = true;
+      const activePrefs = notificationPrefs || loadNotificationPrefs(currentUser.uid);
+      playCallConnectedTone(activePrefs.soundEnabled);
+    }
+  }, [call.status, remotePeers, currentUser.uid, notificationPrefs?.soundEnabled]);
 
   useEffect(() => {
     if (isIncomingRinging) return;
@@ -521,24 +574,66 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
   };
 
-  const handleScreenShare = async () => {
+  const handleStopCasting = async () => {
     if (!transportRef.current) return;
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      toast.error('Screen sharing is not supported on this browser');
-      return;
-    }
+    const restored = await transportRef.current.stopScreenShare(wasCamBeforeShareRef.current);
+    setLocalStream(restored);
+    setScreenSharing(false);
+    setWhiteboardOpen(false);
+    setCamMuted(!wasCamBeforeShareRef.current);
+  };
 
-    if (screenSharing) {
-      const restored = await transportRef.current.stopScreenShare(wasCamBeforeShareRef.current);
-      setLocalStream(restored);
-      setScreenSharing(false);
-      setCamMuted(!wasCamBeforeShareRef.current);
+  const handleStartFullScreenCast = async () => {
+    if (!transportRef.current) return;
+    if (!isScreenShareApiAvailable()) {
+      setCastOpen(true);
+      setSettingsOpen(false);
+      setInviteOpen(false);
+      toast.info('Use Device Media Cast, Live Board, or TV Cast below.');
       return;
     }
 
     wasCamBeforeShareRef.current = !camMuted;
     try {
-      const merged = await transportRef.current.startScreenShare((restored) => {
+      const merged = await transportRef.current.startScreenShare(
+        (restored) => {
+          setLocalStream(restored);
+          setScreenSharing(false);
+          setWhiteboardOpen(false);
+          setCamMuted(!wasCamBeforeShareRef.current);
+        },
+        { includeSystemAudio: true }
+      );
+      if (merged) {
+        setLocalStream(merged);
+        setScreenSharing(true);
+        setCastSourceLabel('Full Screen');
+        setCamMuted(false);
+        setDeviceWarning(null);
+        setCastOpen(false);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return;
+      }
+      setCastOpen(true);
+      setSettingsOpen(false);
+      setInviteOpen(false);
+      if (err instanceof Error && err.name === 'NotAllowedError') {
+        toast.info('Screen capture was blocked here — choose Device Media Cast, Live Board, or TV Cast.');
+      } else if (err instanceof Error) {
+        toast.error(err.message);
+      }
+    }
+  };
+
+  const handleStartMediaFileCast = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !transportRef.current) return;
+    wasCamBeforeShareRef.current = !camMuted;
+    try {
+      const merged = await transportRef.current.startMediaFileCast(file, (restored) => {
         setLocalStream(restored);
         setScreenSharing(false);
         setCamMuted(!wasCamBeforeShareRef.current);
@@ -546,14 +641,87 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       if (merged) {
         setLocalStream(merged);
         setScreenSharing(true);
+        setCastSourceLabel(file.name.slice(0, 18));
         setCamMuted(false);
-        setDeviceWarning(null);
+        setCastOpen(false);
+        toast.success(`Casting ${file.name}`);
       }
     } catch (err) {
-      if (err instanceof Error && err.name !== 'AbortError' && err.name !== 'NotAllowedError') {
-        toast.error(err.message);
-      }
+      toast.error(err instanceof Error ? err.message : 'Unable to cast file');
     }
+  };
+
+  const handleStartWhiteboardCast = async () => {
+    if (!transportRef.current) return;
+    setWhiteboardOpen(true);
+    setCastOpen(false);
+    wasCamBeforeShareRef.current = !camMuted;
+    window.setTimeout(async () => {
+      const canvas = whiteboardCanvasRef.current;
+      if (!canvas || !transportRef.current) return;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#10b981';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText('AirHub Live Cast Board', 36, 56);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '18px sans-serif';
+        ctx.fillText('Draw or annotate anywhere — live 30fps stream', 36, 92);
+      }
+      try {
+        const merged = await transportRef.current.startCanvasCast(canvas, (restored) => {
+          setLocalStream(restored);
+          setScreenSharing(false);
+          setWhiteboardOpen(false);
+          setCamMuted(!wasCamBeforeShareRef.current);
+        });
+        if (merged) {
+          setLocalStream(merged);
+          setScreenSharing(true);
+          setCastSourceLabel('Live Board');
+          setCamMuted(false);
+          toast.success('Live Whiteboard Cast active');
+        }
+      } catch (err) {
+        setWhiteboardOpen(false);
+        toast.error(err instanceof Error ? err.message : 'Unable to cast board');
+      }
+    }, 60);
+  };
+
+  const handleCastToExternalTv = async () => {
+    const anyRemoteVideo = document.querySelector('video[data-remote-cast="true"]') as HTMLVideoElement | null;
+    const res = await castToExternalDisplay(anyRemoteVideo || localVideoRef.current);
+    if (res.started) {
+      toast.success(res.message);
+    } else {
+      toast.info(res.message);
+    }
+  };
+
+  const handleScreenShare = async () => {
+    if (!transportRef.current) return;
+    if (screenSharing) {
+      await handleStopCasting();
+      return;
+    }
+    if (!isScreenShareApiAvailable()) {
+      setCastOpen((v) => !v);
+      setSettingsOpen(false);
+      setInviteOpen(false);
+      return;
+    }
+    await handleStartFullScreenCast();
+  };
+
+  const handleHangupWithTone = () => {
+    const activePrefs = notificationPrefs || loadNotificationPrefs(currentUser.uid);
+    stopIncomingCallRing();
+    stopOutgoingRingback();
+    playCallEndedTone(activePrefs.soundEnabled);
+    onHangup(call);
   };
 
   const handleInvitePerson = async (person: UserPublicProfile) => {
@@ -647,7 +815,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <motion.button
             type="button"
             whileTap={{ scale: 0.94 }}
-            onClick={() => onHangup(call)}
+            onClick={() => {
+              unlockAudioEngine();
+              handleHangupWithTone();
+            }}
             className="h-14 rounded-full bg-rose-500/90 hover:bg-rose-500 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-xl cursor-pointer"
           >
             <PhoneOff className="w-5 h-5" />
@@ -657,7 +828,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <motion.button
             type="button"
             whileTap={{ scale: 0.94 }}
-            onClick={() => onAccept(call.id)}
+            onClick={() => {
+              unlockAudioEngine();
+              onAccept(call.id);
+            }}
             className="h-14 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 shadow-xl cursor-pointer"
           >
             {call.mode === 'video' ? (
@@ -747,7 +921,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => onHangup(call)}
+            onClick={handleHangupWithTone}
             className="w-9 h-9 rounded-xl bg-rose-500 hover:bg-rose-600 text-white grid place-items-center cursor-pointer active:scale-90 transition-transform"
             title="End call"
           >
@@ -767,10 +941,85 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       ? 'grid-cols-2'
       : 'grid-cols-2 lg:grid-cols-3';
 
-  const activeSideDrawer = inviteOpen || settingsOpen;
+  const activeSideDrawer = inviteOpen || settingsOpen || castOpen;
 
   const sideDrawerContent = (
     <div className="space-y-4 text-foreground">
+      {castOpen && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-bold flex items-center gap-2">
+              <Cast className="w-4 h-4 text-primary" />
+              Full Device Casting
+            </span>
+            <button
+              type="button"
+              onClick={() => setCastOpen(false)}
+              className="w-8 h-8 rounded-full hover:bg-secondary grid place-items-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Cast your entire screen &amp; audio, share device videos/slides, annotate on a live board, or send to a TV.
+          </p>
+          <div className="space-y-2">
+            {isScreenShareApiAvailable() && (
+              <button
+                type="button"
+                onClick={() => void handleStartFullScreenCast()}
+                className="w-full min-h-[46px] rounded-2xl bg-primary/12 hover:bg-primary/20 border border-primary/30 px-3.5 py-2.5 text-left flex items-center gap-3 cursor-pointer transition-colors"
+              >
+                <MonitorUp className="w-4 h-4 text-primary shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold">Full Device Screen &amp; Audio</div>
+                  <div className="text-[10px] text-muted-foreground">Share monitor, window, or tab with system audio</div>
+                </div>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => castFileInputRef.current?.click()}
+              className="w-full min-h-[46px] rounded-2xl bg-secondary/70 hover:bg-secondary border border-border px-3.5 py-2.5 text-left flex items-center gap-3 cursor-pointer transition-colors"
+            >
+              <FileVideo className="w-4 h-4 text-primary shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold">Cast Video or Image File</div>
+                <div className="text-[10px] text-muted-foreground">Stream a video or slide directly from your device</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleStartWhiteboardCast()}
+              className="w-full min-h-[46px] rounded-2xl bg-secondary/70 hover:bg-secondary border border-border px-3.5 py-2.5 text-left flex items-center gap-3 cursor-pointer transition-colors"
+            >
+              <Pencil className="w-4 h-4 text-primary shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold">Live Interactive Board Cast</div>
+                <div className="text-[10px] text-muted-foreground">Works on any phone or browser without screen permissions</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCastToExternalTv()}
+              className="w-full min-h-[46px] rounded-2xl bg-secondary/70 hover:bg-secondary border border-border px-3.5 py-2.5 text-left flex items-center gap-3 cursor-pointer transition-colors"
+            >
+              <Tv className="w-4 h-4 text-primary shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold">Cast to TV / Wireless Display</div>
+                <div className="text-[10px] text-muted-foreground">Send call stage to Chromecast, AirPlay, or Smart TV</div>
+              </div>
+            </button>
+          </div>
+          <input
+            ref={castFileInputRef}
+            type="file"
+            accept="video/*,image/*"
+            onChange={(e) => void handleStartMediaFileCast(e)}
+            className="hidden"
+          />
+        </div>
+      )}
       {inviteOpen && (
         <div className="space-y-3">
           <div className="flex items-center justify-between">
@@ -1049,6 +1298,79 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </div>
           )}
 
+          {/* Live Interactive Whiteboard Overlay when casting Live Board */}
+          {whiteboardOpen && (
+            <div className="absolute inset-3 z-25 rounded-3xl bg-slate-950/95 border border-emerald-400/35 shadow-2xl flex flex-col overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+                <span className="text-xs font-semibold text-emerald-300 flex items-center gap-2">
+                  <Pencil className="w-3.5 h-3.5" /> Live Cast Board (Streaming to call)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const c = whiteboardCanvasRef.current;
+                      const ctx = c?.getContext('2d');
+                      if (c && ctx) {
+                        ctx.fillStyle = '#0f172a';
+                        ctx.fillRect(0, 0, c.width, c.height);
+                      }
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Eraser className="w-3 h-3" /> Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleStopCasting()}
+                    className="h-7 px-2.5 rounded-lg bg-rose-500/85 hover:bg-rose-500 text-[11px] font-semibold cursor-pointer"
+                  >
+                    Stop Cast
+                  </button>
+                </div>
+              </div>
+              <canvas
+                ref={whiteboardCanvasRef}
+                width={1280}
+                height={720}
+                onPointerDown={(e) => {
+                  const c = whiteboardCanvasRef.current;
+                  const ctx = c?.getContext('2d');
+                  if (!c || !ctx) return;
+                  whiteboardDrawingRef.current = true;
+                  const rect = c.getBoundingClientRect();
+                  ctx.strokeStyle = '#34d399';
+                  ctx.lineWidth = 6;
+                  ctx.lineCap = 'round';
+                  ctx.beginPath();
+                  ctx.moveTo(
+                    ((e.clientX - rect.left) / rect.width) * c.width,
+                    ((e.clientY - rect.top) / rect.height) * c.height
+                  );
+                }}
+                onPointerMove={(e) => {
+                  if (!whiteboardDrawingRef.current) return;
+                  const c = whiteboardCanvasRef.current;
+                  const ctx = c?.getContext('2d');
+                  if (!c || !ctx) return;
+                  const rect = c.getBoundingClientRect();
+                  ctx.lineTo(
+                    ((e.clientX - rect.left) / rect.width) * c.width,
+                    ((e.clientY - rect.top) / rect.height) * c.height
+                  );
+                  ctx.stroke();
+                }}
+                onPointerUp={() => {
+                  whiteboardDrawingRef.current = false;
+                }}
+                onPointerLeave={() => {
+                  whiteboardDrawingRef.current = false;
+                }}
+                className="flex-1 w-full h-full touch-none cursor-crosshair bg-slate-950"
+              />
+            </div>
+          )}
+
           {/* Self Preview Squircle PiP */}
           {(call.mode === 'video' || hasLocalVideo || screenSharing) && (
             <div className="absolute bottom-2 right-2 sm:top-3 sm:bottom-auto sm:right-3 z-20 group">
@@ -1076,8 +1398,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 </button>
               )}
               {screenSharing && (
-                <span className="absolute bottom-1.5 left-1.5 right-1.5 text-center rounded-lg bg-black/75 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                  Presenting
+                <span className="absolute bottom-1.5 left-1.5 right-1.5 text-center rounded-lg bg-black/75 px-2 py-0.5 text-[10px] font-medium text-emerald-300 truncate">
+                  Casting: {castSourceLabel}
                 </span>
               )}
             </div>
@@ -1157,7 +1479,25 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             }`}
           >
             <MonitorUp className="w-3.5 h-3.5" />
-            <span>Share</span>
+            <span>{screenSharing ? 'Stop' : 'Share'}</span>
+          </motion.button>
+
+          <span className="w-px h-4 bg-white/15" />
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.92 }}
+            onClick={() => {
+              setCastOpen((v) => !v);
+              setSettingsOpen(false);
+              setInviteOpen(false);
+            }}
+            className={`h-8 px-2.5 rounded-full text-xs font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+              castOpen ? 'bg-white text-slate-950 font-semibold' : 'text-white/85'
+            }`}
+          >
+            <Cast className="w-3.5 h-3.5" />
+            <span>Cast</span>
           </motion.button>
 
           <span className="w-px h-4 bg-white/15" />
@@ -1168,6 +1508,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             onClick={() => {
               setSettingsOpen((v) => !v);
               setInviteOpen(false);
+              setCastOpen(false);
             }}
             className={`h-8 px-3 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
               settingsOpen ? 'bg-white text-slate-950 font-semibold' : 'text-white/85'
@@ -1197,7 +1538,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <motion.button
             type="button"
             whileTap={{ scale: 0.93 }}
-            onClick={() => onHangup(call)}
+            onClick={handleHangupWithTone}
             className="flex-1 h-12 rounded-2xl bg-rose-500 hover:bg-rose-600 text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-500/30 cursor-pointer"
           >
             <PhoneOff className="w-5 h-5" />
@@ -1280,7 +1621,24 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             }`}
           >
             <MonitorUp className="w-4 h-4" />
-            <span>Share</span>
+            <span>{screenSharing ? 'Stop Share' : 'Share'}</span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.92 }}
+            onClick={() => {
+              setCastOpen((v) => !v);
+              setInviteOpen(false);
+              setSettingsOpen(false);
+            }}
+            className={`h-11 px-3.5 rounded-xl flex items-center gap-2 text-xs font-semibold cursor-pointer transition-colors ${
+              castOpen ? 'bg-white text-slate-950' : 'bg-white/10 hover:bg-white/18 text-white'
+            }`}
+            title="Full device casting & external display"
+          >
+            <Cast className="w-4 h-4" />
+            <span>Cast</span>
           </motion.button>
 
           <motion.button
@@ -1289,6 +1647,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             onClick={() => {
               setInviteOpen((v) => !v);
               setSettingsOpen(false);
+              setCastOpen(false);
             }}
             className={`w-11 h-11 rounded-xl grid place-items-center cursor-pointer transition-colors ${
               inviteOpen ? 'bg-white text-slate-950' : 'bg-white/10 hover:bg-white/18 text-white'
@@ -1304,6 +1663,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             onClick={() => {
               setSettingsOpen((v) => !v);
               setInviteOpen(false);
+              setCastOpen(false);
             }}
             className={`w-11 h-11 rounded-xl grid place-items-center cursor-pointer transition-colors ${
               settingsOpen ? 'bg-white text-slate-950' : 'bg-white/10 hover:bg-white/18 text-white'
@@ -1318,7 +1678,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           <motion.button
             type="button"
             whileTap={{ scale: 0.94 }}
-            onClick={() => onHangup(call)}
+            onClick={handleHangupWithTone}
             className="h-11 px-5 rounded-xl bg-rose-500 hover:bg-rose-600 text-white font-bold text-xs flex items-center gap-2 cursor-pointer shadow-lg shadow-rose-500/25 transition-colors"
           >
             <PhoneOff className="w-4 h-4" />

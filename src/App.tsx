@@ -109,7 +109,11 @@ import {
   syncMissedCallsRegistry,
   updatePwaAppBadge,
 } from './lib/notificationEngine';
-import { playMessageNotificationChime } from './lib/ringtoneEngine';
+import {
+  playMessageInChatChime,
+  playMessageNotificationChime,
+  unlockAudioEngine,
+} from './lib/ringtoneEngine';
 import { AirHubLogo } from './components/AirHubLogo';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatList } from './components/ChatList';
@@ -1742,33 +1746,37 @@ export default function App() {
         document.visibilityState === 'visible' &&
         document.hasFocus();
 
-      if (!viewingThisChat && notificationPrefs.messagePushEnabled) {
-        const sender = mergedProfiles.find((p) => p.uid === m.senderId);
-        const body = m.attachment
-          ? `Sent ${m.attachment.fileName}`
-          : formatMessagePreviewText(m.text);
+      if (!viewingThisChat) {
+        if (notificationPrefs.messagePushEnabled) {
+          const sender = mergedProfiles.find((p) => p.uid === m.senderId);
+          const body = m.attachment
+            ? `Sent ${m.attachment.fileName}`
+            : formatMessagePreviewText(m.text);
 
-        void deliverPushNotification(
-          {
-            title: sender?.displayName || 'New Encrypted Message',
-            body: body || 'New message',
-            tag: `airhub-msg-${m.senderId}`,
-            renotify: true,
-            vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
-            silent: !notificationPrefs.soundEnabled,
-            data: {
-              kind: 'message',
-              peerUid: m.senderId,
-              section: 'chats',
-              url: `/?chat=${encodeURIComponent(m.senderId)}`,
+          void deliverPushNotification(
+            {
+              title: sender?.displayName || 'New Encrypted Message',
+              body: body || 'New message',
+              tag: `airhub-msg-${m.senderId}`,
+              renotify: true,
+              vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
+              silent: !notificationPrefs.soundEnabled,
+              data: {
+                kind: 'message',
+                peerUid: m.senderId,
+                section: 'chats',
+                url: `/?chat=${encodeURIComponent(m.senderId)}`,
+              },
             },
-          },
-          handleNotificationNavigation
-        );
+            handleNotificationNavigation
+          );
+        }
         playMessageNotificationChime(
           notificationPrefs.soundEnabled,
           notificationPrefs.vibrationEnabled
         );
+      } else {
+        playMessageInChatChime(notificationPrefs.soundEnabled);
       }
     }
 
@@ -1788,33 +1796,37 @@ export default function App() {
         document.visibilityState === 'visible' &&
         document.hasFocus();
 
-      if (!viewingThisGroup && notificationPrefs.groupPushEnabled) {
-        const grp = allGroups.find((g) => g.id === gm.groupId);
-        const preview = gm.attachment
-          ? `Sent ${gm.attachment.fileName}`
-          : formatMessagePreviewText(gm.text);
+      if (!viewingThisGroup) {
+        if (notificationPrefs.groupPushEnabled) {
+          const grp = allGroups.find((g) => g.id === gm.groupId);
+          const preview = gm.attachment
+            ? `Sent ${gm.attachment.fileName}`
+            : formatMessagePreviewText(gm.text);
 
-        void deliverPushNotification(
-          {
-            title: grp ? `${gm.senderName} · ${grp.name}` : gm.senderName,
-            body: preview || 'New group message',
-            tag: `airhub-grp-${gm.groupId}`,
-            renotify: true,
-            vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
-            silent: !notificationPrefs.soundEnabled,
-            data: {
-              kind: 'group-message',
-              groupId: gm.groupId,
-              section: 'chats',
-              url: `/?group=${encodeURIComponent(gm.groupId)}`,
+          void deliverPushNotification(
+            {
+              title: grp ? `${gm.senderName} · ${grp.name}` : gm.senderName,
+              body: preview || 'New group message',
+              tag: `airhub-grp-${gm.groupId}`,
+              renotify: true,
+              vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
+              silent: !notificationPrefs.soundEnabled,
+              data: {
+                kind: 'group-message',
+                groupId: gm.groupId,
+                section: 'chats',
+                url: `/?group=${encodeURIComponent(gm.groupId)}`,
+              },
             },
-          },
-          handleNotificationNavigation
-        );
+            handleNotificationNavigation
+          );
+        }
         playMessageNotificationChime(
           notificationPrefs.soundEnabled,
           notificationPrefs.vibrationEnabled
         );
+      } else {
+        playMessageInChatChime(notificationPrefs.soundEnabled);
       }
     }
   }, [
@@ -2638,10 +2650,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  unlockAudioEngine();
                   void requestPushNotificationPermission().then((res) => {
                     setShowPushBanner(false);
                     if (res === 'granted') {
-                      toast.success('Push notifications active for AirHub');
+                      playMessageNotificationChime(
+                        notificationPrefs.soundEnabled,
+                        notificationPrefs.vibrationEnabled
+                      );
+                      toast.success('Push notifications & sound alerts active for AirHub');
                     } else if (res === 'denied') {
                       toast.info('Notifications blocked — enable in site permissions');
                     }

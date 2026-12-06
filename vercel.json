@@ -60,7 +60,7 @@
   ],
   "rewrites": [
     {
-      "source": "/((?!api/|assets/|src/assets/|sw\\.js|registerSW\\.js|manifest\\.webmanifest|version\\.json|workbox-[^/]+\\.js|icon\\.svg|apple-touch-icon\\.png|pwa-[^/]+\\.png).*)",
+      "source": "/((?!api/|assets/|src/assets/|sw\\.js|registerSW\\.js|manifest\\.webmanifest|version\\.json|workbox-[^/]+\\.js|icon\\.svg|favicon\\.ico|favicon-[^/]+\\.png|apple-touch-icon\\.png|pwa-[^/]+\\.png).*)",
       "destination": "/index.html"
     }
   ]

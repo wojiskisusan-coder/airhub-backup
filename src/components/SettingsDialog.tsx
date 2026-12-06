@@ -67,11 +67,13 @@ import {
 import {
   clearCustomRingtone,
   loadCustomRingtone,
+  playMessageNotificationChime,
   playRingtonePreview,
   RINGTONE_PRESETS,
   RingtonePreset,
   saveCustomRingtoneFile,
   stopRingtonePreview,
+  unlockAudioEngine,
 } from '../lib/ringtoneEngine';
 import { PWAInstallButton } from './PWAInstallButton';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -199,14 +201,17 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
 
   const handleRequestPush = async () => {
+    unlockAudioEngine();
     const res = await requestPushNotificationPermission();
     setPermState(res);
     if (res === 'granted') {
-      toast.success('Push notifications enabled for AirHub');
+      playMessageNotificationChime(notifPrefs.soundEnabled, notifPrefs.vibrationEnabled);
+      toast.success('Push notifications & sound alerts enabled for AirHub');
       void deliverPushNotification({
         title: 'AirHub Push Alerts Ready',
         body: 'You will now receive instant alerts for new messages, cycles, and calls.',
         tag: 'airhub-push-ready',
+        silent: !notifPrefs.soundEnabled,
         data: { kind: 'message', section: 'chats', url: '/' },
       });
     } else if (res === 'denied') {
@@ -913,21 +918,50 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <Music className="w-3.5 h-3.5 text-primary" />
-                  <span>Call Ringtone</span>
+                  <span>Call &amp; Message Alerts</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void playRingtonePreview(
-                      me.uid,
-                      notifPrefs.ringtonePreset,
-                      notifPrefs.vibrationEnabled
-                    )
-                  }
-                  className="text-[11px] font-semibold text-primary hover:underline cursor-pointer"
-                >
-                  Preview &amp; Vibrate
-                </button>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudioEngine();
+                      playMessageNotificationChime(true, notifPrefs.vibrationEnabled);
+                    }}
+                    className="text-[11px] font-semibold text-primary hover:underline cursor-pointer"
+                  >
+                    Test Message
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudioEngine();
+                      void playRingtonePreview(
+                        me.uid,
+                        notifPrefs.ringtonePreset,
+                        notifPrefs.vibrationEnabled,
+                        'audio'
+                      );
+                    }}
+                    className="text-[11px] font-semibold text-primary hover:underline cursor-pointer"
+                  >
+                    Voice Ring
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudioEngine();
+                      void playRingtonePreview(
+                        me.uid,
+                        notifPrefs.ringtonePreset,
+                        notifPrefs.vibrationEnabled,
+                        'video'
+                      );
+                    }}
+                    className="text-[11px] font-semibold text-primary hover:underline cursor-pointer"
+                  >
+                    Video Ring
+                  </button>
+                </div>
               </div>
 
               <select
