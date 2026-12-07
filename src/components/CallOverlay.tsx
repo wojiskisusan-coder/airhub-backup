@@ -332,7 +332,13 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   useEffect(() => {
     transportRef.current?.setCallActive(call.status === 'active');
-  }, [call.status]);
+    if (call.status !== 'ringing') {
+      stopIncomingCallRing();
+    }
+    if (call.status !== 'ringing' || !isOutgoingRinging) {
+      stopOutgoingRingback();
+    }
+  }, [call.status, isOutgoingRinging]);
 
   useEffect(() => {
     transportRef.current?.updateParticipants(participantIds);
