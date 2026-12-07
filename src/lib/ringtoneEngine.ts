@@ -700,8 +700,28 @@ export async function startIncomingCallRing(
   let vibrateTimer: number | null = null;
   let gestureRetryHandler: (() => void) | null = null;
 
+  if (typeof navigator !== 'undefined' && navigator.mediaSession) {
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: 'AirHub Incoming Call',
+        artist: 'Telephony & Intercom',
+        album: 'AirHub Call Ringtone',
+      });
+      navigator.mediaSession.playbackState = 'playing';
+    } catch {
+      // ignore
+    }
+  }
+
   const cleanup = () => {
     cancelled = true;
+    if (typeof navigator !== 'undefined' && navigator.mediaSession) {
+      try {
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        // ignore
+      }
+    }
     if (synthTimer !== null) window.clearInterval(synthTimer);
     if (vibrateTimer !== null) window.clearInterval(vibrateTimer);
     if (gestureRetryHandler && typeof window !== 'undefined') {
