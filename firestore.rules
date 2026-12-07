@@ -201,7 +201,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'callerId', 'calleeId', 'participantIds', 'activeParticipantIds',
           'isGroupCall', 'groupId', 'groupName', 'roomToken', 'callerStreamToken',
-          'calleeStreamToken', 'mode', 'status', 'relayOnly', 'createdAt', 'updatedAt'
+          'calleeStreamToken', 'mode', 'status', 'endReason', 'expiresAtMs', 'relayOnly', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == callId && isValidId(data.id)
         && data.callerId is string && isValidId(data.callerId)
@@ -217,7 +217,29 @@ service cloud.firestore {
         && data.calleeStreamToken is string && data.calleeStreamToken.size() >= 8 && data.calleeStreamToken.size() <= 64 && data.calleeStreamToken.matches('^[a-zA-Z0-9_]+$')
         && data.mode in ['audio', 'video']
         && data.status in ['ringing', 'active', 'ended']
+        && (!('endReason' in data) || (data.endReason in ['hangup', 'declined', 'missed', 'expired', 'cancelled']))
+        && (!('expiresAtMs' in data) || (data.expiresAtMs is int && data.expiresAtMs > 0 && data.expiresAtMs <= 9999999999999))
         && data.relayOnly is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushToken(data, userId, tokenId) {
+      return data.keys().hasAll(['id', 'uid', 'tokenType', 'platform', 'permissionState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'uid', 'tokenType', 'fcmToken', 'webPushEndpoint',
+          'webPushP256dh', 'webPushAuth', 'platform', 'permissionState',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id is string && data.id == tokenId && isValidId(data.id)
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.tokenType in ['fcm', 'webpush', 'hybrid']
+        && (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512))
+        && (!('webPushEndpoint' in data) || (data.webPushEndpoint is string && data.webPushEndpoint.size() <= 1000))
+        && (!('webPushP256dh' in data) || (data.webPushP256dh is string && data.webPushP256dh.size() <= 256))
+        && (!('webPushAuth' in data) || (data.webPushAuth is string && data.webPushAuth.size() <= 128))
+        && data.platform is string && data.platform.size() >= 1 && data.platform.size() <= 64
+        && data.permissionState in ['granted', 'default', 'denied', 'unsupported']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -346,6 +368,36 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'relayOnlyMode', 'autoReconnect', 'chatTheme', 'e2eeSyncedKey', 'e2eeKeyHistory', 'updatedAt']);
+      }
+
+      // Owner-only device push tokens (FCM + Web Push VAPID)
+      match /pushTokens/{tokenId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && resource.data.uid == request.auth.uid && request.auth.uid == userId;
+
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(tokenId)
+          && request.auth.uid == userId
+          && isValidPushToken(incoming(), userId, tokenId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(tokenId)
+          && request.auth.uid == userId
+          && isValidPushToken(incoming(), userId, tokenId)
+          && incoming().id == existing().id
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'tokenType', 'fcmToken', 'webPushEndpoint', 'webPushP256dh',
+            'webPushAuth', 'platform', 'permissionState', 'updatedAt'
+          ]);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
       }
     }
 
@@ -602,8 +654,12 @@ service cloud.firestore {
           (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
             && ((existing().status == 'ringing' && incoming().status == 'active' && isCallParticipant(existing()))
               || incoming().status == 'ended'))
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'endReason', 'updatedAt'])
+            && incoming().status == 'ended')
           || incoming().diff(existing()).affectedKeys().hasOnly(['activeParticipantIds', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['activeParticipantIds', 'status', 'updatedAt'])
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['activeParticipantIds', 'status', 'endReason', 'updatedAt'])
+            && incoming().status == 'ended')
           || incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'updatedAt'])
           || incoming().diff(existing()).affectedKeys().hasOnly(['relayOnly', 'updatedAt'])
         );

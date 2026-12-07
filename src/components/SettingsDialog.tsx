@@ -36,7 +36,7 @@ import {
   UserPrivateAccount,
   UserPublicProfile,
 } from '../types/chat';
-import { BLUEPRINT_LIMITS, normalizeHandle } from '../lib/firebase';
+import { auth, BLUEPRINT_LIMITS, normalizeHandle } from '../lib/firebase';
 import {
   AIRHUB_THEMES,
   AirHubThemeId,
@@ -54,10 +54,16 @@ import {
 } from '../lib/realtimeClient';
 import { checkForAppUpdateNow, getAppBuildId } from '../lib/pwaUpdater';
 import {
+  getCachedPushDiagnostics,
+  PushDiagnostics,
+  syncPushSubscription,
+} from '../lib/fcmClient';
+import {
   AlertCycleFrequency,
   AlertCycleMode,
   deliverPushNotification,
   evaluateAlertCycle,
+  getNotificationEnvironmentStatus,
   getNotificationPermissionState,
   loadNotificationPrefs,
   NotificationPrefs,
@@ -156,6 +162,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [permState, setPermState] = useState<NotificationPermission | 'unsupported'>(() =>
     getNotificationPermissionState()
   );
+  const [pushDiag, setPushDiag] = useState<PushDiagnostics>(() => getCachedPushDiagnostics());
+  const [syncingPush, setSyncingPush] = useState(false);
   const [storedRingtoneName, setStoredRingtoneName] = useState<string>('');
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -183,6 +191,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       setShowRestoreBox(false);
       setNotifPrefs(loadNotificationPrefs(me.uid));
       setPermState(getNotificationPermissionState());
+      setPushDiag(getCachedPushDiagnostics());
+      if (auth.currentUser && getNotificationPermissionState() === 'granted') {
+        void syncPushSubscription({ user: auth.currentUser }).then(setPushDiag);
+      }
       void loadCustomRingtone(me.uid).then((rec) => {
         setStoredRingtoneName(rec?.name || '');
       });
@@ -205,6 +217,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     const res = await requestPushNotificationPermission();
     setPermState(res);
     if (res === 'granted') {
+      if (auth.currentUser) {
+        setSyncingPush(true);
+        await syncPushSubscription({ user: auth.currentUser, forceRefresh: true })
+          .then(setPushDiag)
+          .finally(() => setSyncingPush(false));
+      }
       playMessageNotificationChime(notifPrefs.soundEnabled, notifPrefs.vibrationEnabled);
       toast.success('Push notifications & sound alerts enabled for AirHub');
       void deliverPushNotification({
@@ -218,6 +236,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       toast.error('Notifications blocked in browser settings — allow them in site permissions.');
     } else {
       toast.info('Notifications are not supported in this browser.');
+    }
+  };
+
+  const handleResyncPush = async () => {
+    if (!auth.currentUser) return;
+    setSyncingPush(true);
+    try {
+      const diag = await syncPushSubscription({ user: auth.currentUser, forceRefresh: true });
+      setPushDiag(diag);
+      if (diag.fcmTokenActive || diag.webPushActive) {
+        toast.success('Push channel synced with this device');
+      } else {
+        toast.info(diag.lastError || 'Notification permission is required for push sync');
+      }
+    } finally {
+      setSyncingPush(false);
     }
   };
 
@@ -773,16 +807,46 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </span>
             </div>
 
-            {permState !== 'granted' && permState !== 'unsupported' && (
+            {permState !== 'granted' && permState !== 'unsupported' ? (
               <Button
                 type="button"
                 size="sm"
                 className="w-full h-9 gradient-brand text-primary-foreground"
+                disabled={syncingPush}
                 onClick={() => void handleRequestPush()}
               >
                 <Bell className="w-3.5 h-3.5 mr-1.5" />
-                Enable Browser &amp; PWA Push Notifications
+                {syncingPush ? 'Registering…' : 'Enable Browser & PWA Push Notifications'}
               </Button>
+            ) : (
+              permState === 'granted' && (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-secondary/50 border border-border/60 px-3 py-2 text-[11px]">
+                  <div className="min-w-0 text-muted-foreground">
+                    <span className="font-semibold text-foreground">
+                      {pushDiag.fcmTokenActive
+                        ? 'FCM + Web Push Active'
+                        : pushDiag.webPushActive
+                        ? 'Web Push Active'
+                        : 'Service Worker Ready'}
+                    </span>
+                    <span className="block truncate">
+                      {!getNotificationEnvironmentStatus().vibrationSupported
+                        ? 'Vibration API unavailable on this device (sound & banner alerts active)'
+                        : pushDiag.standalonePwa
+                        ? 'Installed PWA channel active'
+                        : 'Browser background push active'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={syncingPush}
+                    onClick={() => void handleResyncPush()}
+                    className="text-[11px] font-semibold text-primary hover:underline shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {syncingPush ? 'Syncing…' : 'Re-sync'}
+                  </button>
+                </div>
+              )
             )}
 
             <div className="space-y-1.5">

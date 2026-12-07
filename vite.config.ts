@@ -13,6 +13,7 @@ export default defineConfig(({ command }) => {
   return {
     define: {
       __APP_BUILD_ID__: JSON.stringify(buildId),
+      __IS_DEV_SERVER__: JSON.stringify(!isBuild),
     },
     plugins: [
       react(),
@@ -27,6 +28,7 @@ export default defineConfig(({ command }) => {
           'favicon-32x32.png',
           'apple-touch-icon.png',
           'sw-notifications.js',
+          'firebase-messaging-sw.js',
           'assets/aistudio/AirHub_Chime__trim_0_00-0_01__Audio_32e849c0.mp3',
           'assets/aistudio/Glass_Chime_Notification_Audio_53803a48.mp3',
         ],
@@ -111,8 +113,7 @@ export default defineConfig(({ command }) => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Writes dist/version.json on every production build so live PWAs detect deploys immediately

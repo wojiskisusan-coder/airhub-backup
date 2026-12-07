@@ -204,6 +204,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     try {
       await sendEncryptedTextMessage({
         myUid: currentUser.uid,
+        myDisplayName: currentUser.displayName,
         myPublicKeyX: currentUser.publicKeyJwk?.x,
         peer,
         myPrivateKey,

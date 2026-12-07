@@ -9,6 +9,8 @@ import {
 import {
   collection,
   doc,
+  getDoc,
+  getDocFromServer,
   onSnapshot,
   query,
   where,
@@ -76,16 +78,25 @@ import {
 } from './lib/chatThemes';
 import {
   acceptCallSessionDoc,
+  CALL_RING_TIMEOUT_MS,
   clearDecryptedAttachmentCache,
+  declineCallById,
+  expireStaleRingingCall,
   fetchServerPrivateSettings,
   grantUserVerifiedBadge,
+  isCallSessionExpired,
   isSuperAdminEmail,
   leaveMultiCallSessionDoc,
   realtimeClient,
   startCallSessionDoc,
+  syncMissedStateFromServer,
   updateUserChatTheme,
   updateUserProfileDocs,
 } from './lib/realtimeClient';
+import {
+  cleanupPushTokensOnSignOut,
+  syncPushSubscription,
+} from './lib/fcmClient';
 import { setPwaCallBusy } from './lib/pwaUpdater';
 import { formatMessagePreviewText } from './lib/gifLibrary';
 import {
@@ -119,6 +130,8 @@ import {
   installAudioUnlockListeners,
   playMessageInChatChime,
   playMessageNotificationChime,
+  stopIncomingCallRing,
+  stopOutgoingRingback,
   unlockAudioEngine,
 } from './lib/ringtoneEngine';
 import { checkMediaPermissionStatus } from './lib/callTransport';
@@ -300,8 +313,10 @@ export default function App() {
   const deepLinkHandledRef = useRef<boolean>(false);
   const sessionBootEpochRef = useRef<number>(Date.now());
   const seenLiveMsgIdsRef = useRef<Set<string>>(new Set());
+  const seenSwPushEventIdsRef = useRef<Set<string>>(new Set());
   const msgNotifArmedAtRef = useRef<number>(Date.now() + 2500);
   const notifiedCallIdsRef = useRef<Set<string>>(new Set());
+  const expiredCallAttemptedRef = useRef<Set<string>>(new Set());
   const startupPermCheckedUidRef = useRef<string | null>(null);
   const [typingClockMs, setTypingClockMs] = useState<number>(() => Date.now());
 
@@ -344,7 +359,9 @@ export default function App() {
         aesKeyCacheRef.current.clear();
         importedKeysRef.current.clear();
         seenLiveMsgIdsRef.current.clear();
+        seenSwPushEventIdsRef.current.clear();
         notifiedCallIdsRef.current.clear();
+        expiredCallAttemptedRef.current.clear();
         startupPermCheckedUidRef.current = null;
         autoGoldSyncedRef.current = false;
         deepLinkHandledRef.current = false;
@@ -691,7 +708,7 @@ export default function App() {
     };
   }, [authReady, firebaseUser?.uid]);
 
-  // Handle ?u=handle, ?chat=uid, ?group=id, ?section=calls deep links & notification clicks
+  // Handle ?u=handle, ?chat=uid, ?group=id, ?section=calls, ?callId=...&action=answer|decline deep links
   useEffect(() => {
     if (deepLinkHandledRef.current || !ownProfile) return;
     if (typeof window === 'undefined') return;
@@ -700,9 +717,26 @@ export default function App() {
     const chatParam = params.get('chat');
     const groupParam = params.get('group');
     const sectionParam = params.get('section');
+    const callIdParam = params.get('callId');
+    const actionParam = params.get('action');
 
-    if (!target && !chatParam && !groupParam && !sectionParam) {
+    if (!target && !chatParam && !groupParam && !sectionParam && !callIdParam) {
       deepLinkHandledRef.current = true;
+      return;
+    }
+
+    if (callIdParam && (actionParam === 'answer' || actionParam === 'decline')) {
+      deepLinkHandledRef.current = true;
+      window.history.replaceState({}, '', window.location.pathname);
+      void clearNotificationsByTag(`airhub-call-${callIdParam}`);
+      if (actionParam === 'decline') {
+        stopIncomingCallRing();
+        stopOutgoingRingback();
+        void declineCallById(callIdParam, ownProfile.uid).catch(() => {});
+        setActiveSection('calls');
+      } else {
+        void handleRequestCallAccept(callIdParam);
+      }
       return;
     }
 
@@ -978,6 +1012,20 @@ export default function App() {
             },
           };
         });
+      } else if (event === 'ws:reconnected') {
+        void syncMissedStateFromServer(uid).then(({ calls }) => {
+          if (calls.length > 0) {
+            setParticipantCalls((prev) => {
+              const map = new Map<string, CallSessionDoc>();
+              for (const c of prev) map.set(c.id, c);
+              for (const c of calls) map.set(c.id, c);
+              return Array.from(map.values());
+            });
+          }
+        });
+        if (firebaseUser) {
+          void syncPushSubscription({ user: firebaseUser });
+        }
       }
     });
 
@@ -990,6 +1038,58 @@ export default function App() {
       }
     };
   }, [firebaseUser?.uid, profiles]);
+
+  // 5B. Sync FCM + Web Push subscriptions whenever authenticated user grants notifications or returns to foreground
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const runSync = () => {
+      if (getNotificationPermissionState() !== 'granted') return;
+      void syncPushSubscription({
+        user: firebaseUser,
+        onForegroundPush: (incoming) => {
+          if (incoming.eventId) {
+            seenSwPushEventIdsRef.current.add(incoming.eventId);
+          }
+          if (
+            incoming.eventType === 'call:cancelled' ||
+            incoming.eventType === 'call:ended' ||
+            incoming.eventType === 'call:expired'
+          ) {
+            stopIncomingCallRing();
+            stopOutgoingRingback();
+            releaseWakeLock('alert:call');
+            if (incoming.callId) {
+              void clearNotificationsByTag(`airhub-call-${incoming.callId}`);
+            }
+          } else if (incoming.kind === 'call' && incoming.eventType === 'call:ringing') {
+            void syncMissedStateFromServer(firebaseUser.uid).then(({ calls }) => {
+              if (calls.length > 0) {
+                setParticipantCalls((prev) => {
+                  const map = new Map<string, CallSessionDoc>();
+                  for (const c of prev) map.set(c.id, c);
+                  for (const c of calls) map.set(c.id, c);
+                  return Array.from(map.values());
+                });
+              }
+            });
+          }
+        },
+      });
+    };
+
+    runSync();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        runSync();
+      }
+    };
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('focus', onFocusOrVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('focus', onFocusOrVisible);
+    };
+  }, [firebaseUser?.uid]);
 
   const currentUser = useMemo(
     () =>
@@ -1516,8 +1616,11 @@ export default function App() {
 
   const activeCall = useMemo(() => {
     const byId = new Map<string, CallSessionDoc>();
+    const now = Date.now();
     for (const c of allCallHistory) {
-      if (c.status !== 'ended') byId.set(c.id, c);
+      if (c.status !== 'ended' && !isCallSessionExpired(c, now)) {
+        byId.set(c.id, c);
+      }
     }
     return (
       Array.from(byId.values()).sort(
@@ -1526,9 +1629,59 @@ export default function App() {
     );
   }, [allCallHistory]);
 
+  // Immediately terminate audio/notifications and expire stale ringing invitations after timeout
+  useEffect(() => {
+    if (!currentUser) return;
+    const now = Date.now();
+    for (const c of allCallHistory) {
+      if (
+        c.status === 'ringing' &&
+        isCallSessionExpired(c, now) &&
+        !expiredCallAttemptedRef.current.has(c.id)
+      ) {
+        expiredCallAttemptedRef.current.add(c.id);
+        void clearNotificationsByTag(`airhub-call-${c.id}`);
+        void expireStaleRingingCall(
+          c,
+          c.callerId === currentUser.uid ? 'missed' : 'expired'
+        );
+      }
+    }
+  }, [allCallHistory, currentUser?.uid]);
+
   useEffect(() => {
     setPwaCallBusy(Boolean(activeCall));
-  }, [activeCall]);
+    if (!activeCall) {
+      stopIncomingCallRing();
+      stopOutgoingRingback();
+      releaseWakeLock('alert:call');
+      return;
+    }
+
+    if (activeCall.status !== 'ringing' || !currentUser) return;
+
+    const expiryMs =
+      typeof activeCall.expiresAtMs === 'number' && activeCall.expiresAtMs > 0
+        ? activeCall.expiresAtMs
+        : (activeCall.createdAt?.toMillis?.() || Date.now()) + CALL_RING_TIMEOUT_MS;
+    const remainingMs = Math.max(500, expiryMs - Date.now());
+
+    const timer = window.setTimeout(() => {
+      stopIncomingCallRing();
+      stopOutgoingRingback();
+      releaseWakeLock('alert:call');
+      void clearNotificationsByTag(`airhub-call-${activeCall.id}`);
+      if (!expiredCallAttemptedRef.current.has(activeCall.id)) {
+        expiredCallAttemptedRef.current.add(activeCall.id);
+        void expireStaleRingingCall(
+          activeCall,
+          activeCall.callerId === currentUser.uid ? 'missed' : 'expired'
+        );
+      }
+    }, remainingMs);
+
+    return () => window.clearTimeout(timer);
+  }, [activeCall?.id, activeCall?.status, activeCall?.expiresAtMs, currentUser?.uid]);
 
   const remoteCallUser = useMemo(() => {
     if (!activeCall || !currentUser) return null;
@@ -1774,18 +1927,63 @@ export default function App() {
     };
   }, [currentUser?.uid, privateSettings?.uid]);
 
-  // Listen to Service Worker notification clicks & wake events
+  // Listen to Service Worker notification clicks, push arrivals, call cancellations, & wake events
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSwMessage = (evt: MessageEvent) => {
       const payload = evt.data as
-        | { type?: string; data?: AirHubNotificationData; action?: string }
+        | {
+            type?: string;
+            data?: AirHubNotificationData & { eventId?: string; eventType?: string };
+            action?: string;
+            callId?: string;
+            foreground?: boolean;
+          }
         | undefined;
       if (!payload) return;
       if (payload.type === 'AIRHUB_WAKE_ALERT') {
         acquireWakeLock('sw-wake');
         window.setTimeout(() => releaseWakeLock('sw-wake'), 15_000);
         unlockAudioEngine();
+        return;
+      }
+      if (payload.type === 'AIRHUB_CALL_TERMINATED') {
+        stopIncomingCallRing();
+        stopOutgoingRingback();
+        releaseWakeLock('alert:call');
+        if (payload.callId) {
+          void clearNotificationsByTag(`airhub-call-${payload.callId}`);
+        }
+        if (currentUser) {
+          void syncMissedStateFromServer(currentUser.uid).then(({ calls }) => {
+            if (calls.length > 0) {
+              setParticipantCalls((prev) => {
+                const map = new Map<string, CallSessionDoc>();
+                for (const c of prev) map.set(c.id, c);
+                for (const c of calls) map.set(c.id, c);
+                return Array.from(map.values());
+              });
+            }
+          });
+        }
+        return;
+      }
+      if (payload.type === 'AIRHUB_PUSH_RECEIVED') {
+        if (payload.data?.eventId) {
+          seenSwPushEventIdsRef.current.add(payload.data.eventId);
+        }
+        if (currentUser && (payload.data?.kind === 'call' || payload.foreground === false)) {
+          void syncMissedStateFromServer(currentUser.uid).then(({ calls }) => {
+            if (calls.length > 0) {
+              setParticipantCalls((prev) => {
+                const map = new Map<string, CallSessionDoc>();
+                for (const c of prev) map.set(c.id, c);
+                for (const c of calls) map.set(c.id, c);
+                return Array.from(map.values());
+              });
+            }
+          });
+        }
         return;
       }
       if (payload.type !== 'AIRHUB_NOTIFICATION_CLICK' || !payload.data) return;
@@ -1799,8 +1997,17 @@ export default function App() {
         void handleRequestCallAccept(payload.data.callId);
         return;
       }
-      if (payload.action === 'decline' && payload.data.kind === 'call' && activeCall && currentUser) {
-        void leaveMultiCallSessionDoc(activeCall, currentUser.uid);
+      if (payload.action === 'decline' && payload.data.kind === 'call' && currentUser) {
+        stopIncomingCallRing();
+        stopOutgoingRingback();
+        if (payload.data.callId) {
+          void clearNotificationsByTag(`airhub-call-${payload.data.callId}`);
+        }
+        if (activeCall && (!payload.data.callId || activeCall.id === payload.data.callId)) {
+          void leaveMultiCallSessionDoc(activeCall, currentUser.uid, 'declined');
+        } else if (payload.data.callId) {
+          void declineCallById(payload.data.callId, currentUser.uid);
+        }
         return;
       }
       handleNotificationNavigation(payload.data);
@@ -1835,13 +2042,15 @@ export default function App() {
 
       if (!viewingThisChat) {
         const sender = mergedProfiles.find((p) => p.uid === m.senderId);
-        if (notificationPrefs.messagePushEnabled) {
+        const alreadyShownBySw = seenSwPushEventIdsRef.current.has(m.id);
+        if (notificationPrefs.messagePushEnabled && !alreadyShownBySw) {
           const body = m.attachment
             ? `Sent ${m.attachment.fileName}`
             : formatMessagePreviewText(m.text);
 
           void deliverPushNotification(
             {
+              dedupeKey: `msg:${m.id}`,
               title: sender?.displayName || 'New Encrypted Message',
               body: body || 'New message',
               tag: `airhub-msg-${m.senderId}`,
@@ -1862,6 +2071,7 @@ export default function App() {
           title: sender?.displayName || 'New Encrypted Message',
           kind: 'message',
           vibrationEnabled: notificationPrefs.vibrationEnabled,
+          skipVibration: true,
           durationMs: 8000,
         });
         playMessageNotificationChime(
@@ -1891,13 +2101,15 @@ export default function App() {
 
       if (!viewingThisGroup) {
         const grp = allGroups.find((g) => g.id === gm.groupId);
-        if (notificationPrefs.groupPushEnabled) {
+        const alreadyShownBySw = seenSwPushEventIdsRef.current.has(gm.id);
+        if (notificationPrefs.groupPushEnabled && !alreadyShownBySw) {
           const preview = gm.attachment
             ? `Sent ${gm.attachment.fileName}`
             : formatMessagePreviewText(gm.text);
 
           void deliverPushNotification(
             {
+              dedupeKey: `gmsg:${gm.id}`,
               title: grp ? `${gm.senderName} · ${grp.name}` : gm.senderName,
               body: preview || 'New group message',
               tag: `airhub-grp-${gm.groupId}`,
@@ -1918,6 +2130,7 @@ export default function App() {
           title: grp ? `${gm.senderName} · ${grp.name}` : gm.senderName,
           kind: 'message',
           vibrationEnabled: notificationPrefs.vibrationEnabled,
+          skipVibration: true,
           durationMs: 8000,
         });
         playMessageNotificationChime(
@@ -1945,6 +2158,7 @@ export default function App() {
     if (!currentUser || !activeCall || !remoteCallUser) return;
     const isIncoming =
       activeCall.status === 'ringing' &&
+      !isCallSessionExpired(activeCall) &&
       activeCall.callerId !== currentUser.uid &&
       !(activeCall.activeParticipantIds || []).includes(currentUser.uid);
 
@@ -1962,12 +2176,15 @@ export default function App() {
       title: `Incoming ${activeCall.mode === 'video' ? 'Video' : 'Voice'} Call · ${callerTitle}`,
       kind: 'call',
       vibrationEnabled: notificationPrefs.vibrationEnabled,
+      skipVibration: true,
       durationMs: 35_000,
     });
 
-    if (notificationPrefs.callPushEnabled) {
+    const alreadyShownBySw = seenSwPushEventIdsRef.current.has(`call:ring:${activeCall.id}`);
+    if (notificationPrefs.callPushEnabled && !alreadyShownBySw) {
       void deliverPushNotification(
         {
+          dedupeKey: `call:${activeCall.id}`,
           title: `Incoming ${activeCall.mode === 'video' ? 'Video' : 'Voice'} Call`,
           body: `${callerTitle} is calling you on AirHub`,
           tag: `airhub-call-${activeCall.id}`,
@@ -2110,6 +2327,9 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    stopIncomingCallRing();
+    stopOutgoingRingback();
+    await cleanupPushTokensOnSignOut(auth.currentUser);
     clearDerivedKeyCache();
     clearDecryptedAttachmentCache();
     aesKeyCacheRef.current.clear();
@@ -2280,6 +2500,7 @@ export default function App() {
 
     await startCallSessionDoc({
       callerId: currentUser.uid,
+      callerDisplayName: currentUser.displayName,
       calleeId: targetPeer.uid,
       participantIds: [currentUser.uid, targetPeer.uid],
       mode,
@@ -2308,6 +2529,7 @@ export default function App() {
 
     await startCallSessionDoc({
       callerId: currentUser.uid,
+      callerDisplayName: currentUser.displayName,
       calleeId: otherMembers[0],
       participantIds: grp.memberIds.slice(0, 12),
       isGroupCall: true,
@@ -2319,20 +2541,50 @@ export default function App() {
   };
 
   const handleRequestCallAccept = async (callId: string) => {
-    if (!activeCall || !currentUser) return;
-    const { checkMediaPermissionStatus } = await import('./lib/callTransport');
-    const perm = await checkMediaPermissionStatus();
-    const needsPrompt =
-      (activeCall.mode === 'video' &&
-        (perm.camera !== 'granted' || perm.microphone !== 'granted')) ||
-      (activeCall.mode === 'audio' && perm.microphone !== 'granted');
-
-    if (needsPrompt) {
-      setMediaPrompt({ mode: activeCall.mode, purpose: 'accept-call', callId });
+    if (!currentUser) return;
+    let targetCall = activeCall && activeCall.id === callId ? activeCall : null;
+    if (!targetCall) {
+      try {
+        const snap = await getDocFromServer(doc(db, 'calls', callId)).catch(() =>
+          getDoc(doc(db, 'calls', callId))
+        );
+        if (snap.exists()) {
+          targetCall = snap.data() as CallSessionDoc;
+        }
+      } catch {
+        targetCall = null;
+      }
+    }
+    if (!targetCall) {
+      toast.error('Incoming call no longer exists');
+      return;
+    }
+    if (targetCall.status === 'ended' || isCallSessionExpired(targetCall)) {
+      stopIncomingCallRing();
+      void clearNotificationsByTag(`airhub-call-${callId}`);
+      toast.info('This incoming call already ended or expired');
       return;
     }
 
-    await acceptCallSessionDoc(callId, currentUser.uid);
+    const { checkMediaPermissionStatus } = await import('./lib/callTransport');
+    const perm = await checkMediaPermissionStatus();
+    const needsPrompt =
+      (targetCall.mode === 'video' &&
+        (perm.camera !== 'granted' || perm.microphone !== 'granted')) ||
+      (targetCall.mode === 'audio' && perm.microphone !== 'granted');
+
+    if (needsPrompt) {
+      setMediaPrompt({ mode: targetCall.mode, purpose: 'accept-call', callId });
+      return;
+    }
+
+    stopIncomingCallRing();
+    void clearNotificationsByTag(`airhub-call-${callId}`);
+    try {
+      await acceptCallSessionDoc(callId, currentUser.uid);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to join call');
+    }
   };
 
   const handleConfirmMediaPermissions = async (selection: {
@@ -2355,12 +2607,16 @@ export default function App() {
         // ignore
       }
       setShowPushBanner(getNotificationPermissionState() === 'default');
+      if (auth.currentUser && getNotificationPermissionState() === 'granted') {
+        void syncPushSubscription({ user: auth.currentUser, forceRefresh: true });
+      }
       toast.success('Voice, video, and wake alerts are ready for calls');
     } else if (pending.purpose === 'start-call' && currentUser && privateSettings) {
       const targetUid = pending.peerUid || activePeer?.uid;
       if (targetUid) {
         await startCallSessionDoc({
           callerId: currentUser.uid,
+          callerDisplayName: currentUser.displayName,
           calleeId: targetUid,
           participantIds: [currentUser.uid, targetUid],
           mode: selection.grantedMode,
@@ -2377,6 +2633,7 @@ export default function App() {
       if (others.length > 0) {
         await startCallSessionDoc({
           callerId: currentUser.uid,
+          callerDisplayName: currentUser.displayName,
           calleeId: others[0],
           participantIds: pending.group.memberIds.slice(0, 12),
           isGroupCall: true,
@@ -2387,7 +2644,13 @@ export default function App() {
         });
       }
     } else if (pending.purpose === 'accept-call' && pending.callId && currentUser) {
-      await acceptCallSessionDoc(pending.callId, currentUser.uid);
+      stopIncomingCallRing();
+      void clearNotificationsByTag(`airhub-call-${pending.callId}`);
+      try {
+        await acceptCallSessionDoc(pending.callId, currentUser.uid);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Unable to join call');
+      }
     }
   };
 
@@ -2773,6 +3036,9 @@ export default function App() {
                   void requestPushNotificationPermission().then((res) => {
                     setShowPushBanner(false);
                     if (res === 'granted') {
+                      if (auth.currentUser) {
+                        void syncPushSubscription({ user: auth.currentUser, forceRefresh: true });
+                      }
                       playMessageNotificationChime(
                         notificationPrefs.soundEnabled,
                         notificationPrefs.vibrationEnabled

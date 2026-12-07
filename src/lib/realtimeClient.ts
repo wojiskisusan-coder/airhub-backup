@@ -7,16 +7,20 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import {
   AccountType,
   AvailabilityStatus,
   BADGE_TIER_CONFIG,
   BadgeTier,
+  CallEndReason,
   CallSessionDoc,
   ChatThemeId,
   DecryptedGroupMessage,
@@ -51,6 +55,7 @@ import {
   generateGroupSymmetricKeyBase64,
   importGroupSymmetricAesKey,
 } from './e2ee';
+import { dispatchBackgroundPush } from './fcmClient';
 import {
   getRelayHttpUrl,
   getRelayWsUrl,
@@ -64,33 +69,79 @@ export class RealtimeClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
+  private pongTimeoutTimer: number | null = null;
   private accountId: string | null = null;
   private handlers = new Set<RealtimeEventHandler>();
   private shouldReconnect = true;
   private onlineAccounts = new Set<string>();
   private consecutiveFailures = 0;
   private openedOnce = false;
+  private wasDisconnected = false;
   private wakeListenersBound = false;
+
+  private clearPongTimeout(): void {
+    if (this.pongTimeoutTimer !== null) {
+      window.clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
+  private probeConnectionOrReconnect(timeoutMs = 4500): void {
+    if (!this.shouldReconnect || !this.accountId) return;
+    if (navigator.onLine === false) return;
+
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.consecutiveFailures = 0;
+      this.connect(this.accountId);
+      return;
+    }
+
+    if (this.ws.readyState === WebSocket.OPEN) {
+      const socket = this.ws;
+      this.clearPongTimeout();
+      this.send('presence:ping', { ts: Date.now() });
+      this.pongTimeoutTimer = window.setTimeout(() => {
+        if (this.ws === socket) {
+          // Dead half-open TCP socket after Wi-Fi/cellular handoff — force clean close & reconnect
+          try {
+            socket.close(4000, 'ping-timeout');
+          } catch {
+            // ignore
+          }
+        }
+      }, timeoutMs);
+    }
+  }
 
   private ensureWakeListeners(): void {
     if (this.wakeListenersBound || typeof window === 'undefined') return;
     this.wakeListenersBound = true;
-    const reconnectIfNeeded = () => {
-      if (!this.shouldReconnect || !this.accountId) return;
-      if (navigator.onLine === false) return;
-      if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
-        this.consecutiveFailures = 0;
-        this.connect(this.accountId);
-      } else if (this.ws.readyState === WebSocket.OPEN) {
-        this.send('presence:ping', { ts: Date.now() });
-      }
-    };
-    window.addEventListener('online', reconnectIfNeeded);
+
+    window.addEventListener('online', () => {
+      this.consecutiveFailures = 0;
+      this.probeConnectionOrReconnect(3500);
+    });
+    window.addEventListener('offline', () => {
+      this.clearPongTimeout();
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        reconnectIfNeeded();
+        this.probeConnectionOrReconnect(4500);
       }
     });
+
+    // React immediately when Android switches between Wi-Fi and mobile data
+    const navConnection = (
+      navigator as Navigator & {
+        connection?: EventTarget;
+      }
+    ).connection;
+    if (navConnection && typeof navConnection.addEventListener === 'function') {
+      navConnection.addEventListener('change', () => {
+        this.consecutiveFailures = 0;
+        this.probeConnectionOrReconnect(3000);
+      });
+    }
   }
 
   private startHeartbeat(): void {
@@ -99,7 +150,7 @@ export class RealtimeClient {
     }
     this.heartbeatTimer = window.setInterval(() => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.send('presence:ping', { ts: Date.now() });
+        this.probeConnectionOrReconnect(8000);
       }
     }, 25_000);
   }
@@ -109,6 +160,7 @@ export class RealtimeClient {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.clearPongTimeout();
   }
 
   isConnected(): boolean {
@@ -144,17 +196,24 @@ export class RealtimeClient {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       openedThisAttempt = true;
+      const isReconnect = this.openedOnce && this.wasDisconnected;
       this.openedOnce = true;
+      this.wasDisconnected = false;
       this.consecutiveFailures = 0;
       this.startHeartbeat();
       if (this.accountId) {
         this.send('presence:hello', { accountId: this.accountId });
       }
-      this.emitLocal('ws:connected', { connected: true });
+      this.emitLocal('ws:connected', { connected: true, reconnected: isReconnect });
+      if (isReconnect) {
+        this.emitLocal('ws:reconnected', { ts: Date.now() });
+      }
     };
 
     ws.onmessage = (evt) => {
+      this.clearPongTimeout();
       try {
         const parsed = JSON.parse(evt.data as string) as { event: string; payload: unknown };
         if (parsed.event === 'pong') return;
@@ -175,8 +234,14 @@ export class RealtimeClient {
     };
 
     ws.onclose = () => {
+      if (this.ws === ws) {
+        this.ws = null;
+      }
       this.stopHeartbeat();
       this.onlineAccounts.clear();
+      if (this.openedOnce) {
+        this.wasDisconnected = true;
+      }
       this.emitLocal('ws:disconnected', { connected: false });
       if (!this.shouldReconnect) return;
 
@@ -189,9 +254,10 @@ export class RealtimeClient {
         return;
       }
 
-      const delayMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(4, this.consecutiveFailures)));
+      const baseDelay = Math.min(30_000, 1200 * Math.pow(2, Math.min(4, this.consecutiveFailures)));
+      const jitter = Math.floor(Math.random() * 450);
       if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = window.setTimeout(() => this.connect(), delayMs);
+      this.reconnectTimer = window.setTimeout(() => this.connect(), baseDelay + jitter);
     };
   }
 
@@ -706,6 +772,7 @@ export async function sendTypingStateFirestore(
 
 export async function sendEncryptedTextMessage(params: {
   myUid: string;
+  myDisplayName?: string;
   myPublicKeyX?: string;
   peer: UserPublicProfile;
   myPrivateKey: CryptoKey;
@@ -756,6 +823,16 @@ export async function sendEncryptedTextMessage(params: {
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, msgPath);
   }
+
+  // Never include plaintext E2EE message content in push payloads
+  void dispatchBackgroundPush({
+    kind: 'message',
+    eventType: 'msg:new',
+    eventId: msgId,
+    conversationId: convId,
+    recipientUids: [params.peer.uid],
+    senderDisplayName: params.myDisplayName || 'AirHub Contact',
+  });
 }
 
 export interface SendEncryptedAttachmentParams {
@@ -1316,6 +1393,19 @@ export async function sendGroupTextMessage(params: {
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `groups/${params.group.id}/messages/${msgId}`);
   }
+
+  const recipientUids = params.group.memberIds.filter((id) => id !== params.sender.uid);
+  if (recipientUids.length > 0) {
+    void dispatchBackgroundPush({
+      kind: 'group-message',
+      eventType: 'msg:new',
+      eventId: msgId,
+      groupId: params.group.id,
+      groupName: params.group.name,
+      recipientUids,
+      senderDisplayName: params.sender.displayName,
+    });
+  }
 }
 
 export async function sendGroupAttachmentWithProgress(params: {
@@ -1559,8 +1649,23 @@ export async function sendGroupAttachmentWithProgress(params: {
 
 // === 1:1 & Multi-Participant Calls ===
 
+export const CALL_RING_TIMEOUT_MS = 45_000;
+
+export function isCallSessionExpired(call: CallSessionDoc, nowMs = Date.now()): boolean {
+  if (call.status !== 'ringing') return false;
+  if (typeof call.expiresAtMs === 'number' && call.expiresAtMs > 0) {
+    return nowMs > call.expiresAtMs;
+  }
+  const createdMs = call.createdAt?.toMillis?.();
+  if (typeof createdMs === 'number' && createdMs > 0) {
+    return nowMs - createdMs > 60_000;
+  }
+  return false;
+}
+
 export async function startCallSessionDoc(params: {
   callerId: string;
+  callerDisplayName?: string;
   calleeId: string;
   participantIds?: string[];
   isGroupCall?: boolean;
@@ -1573,6 +1678,7 @@ export async function startCallSessionDoc(params: {
   const roomToken = `rl_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const callerStreamToken = `st_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
   const calleeStreamToken = `st_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+  const expiresAtMs = Date.now() + CALL_RING_TIMEOUT_MS;
 
   const allParticipants = Array.from(
     new Set([params.callerId, params.calleeId, ...(params.participantIds || [])].filter(Boolean))
@@ -1590,6 +1696,7 @@ export async function startCallSessionDoc(params: {
     calleeStreamToken,
     mode: params.mode,
     status: 'ringing',
+    expiresAtMs,
     relayOnly: params.relayOnly,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1605,6 +1712,21 @@ export async function startCallSessionDoc(params: {
     handleFirestoreError(error, OperationType.CREATE, callPath);
   }
 
+  const recipientUids = allParticipants.filter((id) => id !== params.callerId);
+  if (recipientUids.length > 0) {
+    void dispatchBackgroundPush({
+      kind: 'call',
+      eventType: 'call:ringing',
+      eventId: `call:ring:${callId}`,
+      callId,
+      recipientUids,
+      mode: params.mode,
+      expiresAtMs,
+      senderDisplayName: params.callerDisplayName || 'AirHub Contact',
+      groupName: params.groupName,
+    });
+  }
+
   return {
     ...(payload as unknown as CallSessionDoc),
     createdAt: null,
@@ -1615,6 +1737,21 @@ export async function startCallSessionDoc(params: {
 export async function acceptCallSessionDoc(callId: string, uid?: string): Promise<void> {
   const callPath = `calls/${callId}`;
   try {
+    const snap = await getDocFromServer(doc(db, 'calls', callId)).catch(() =>
+      getDoc(doc(db, 'calls', callId))
+    );
+    if (!snap.exists()) {
+      throw new Error('Call session no longer exists');
+    }
+    const existing = snap.data() as CallSessionDoc;
+    if (existing.status === 'ended') {
+      throw new Error('This call has already ended');
+    }
+    if (isCallSessionExpired(existing)) {
+      await expireStaleRingingCall(existing).catch(() => {});
+      throw new Error('Incoming call invitation expired');
+    }
+
     if (uid) {
       await updateDoc(doc(db, 'calls', callId), {
         status: 'active',
@@ -1628,6 +1765,14 @@ export async function acceptCallSessionDoc(callId: string, uid?: string): Promis
       });
     }
   } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('expired') ||
+        error.message.includes('already ended') ||
+        error.message.includes('no longer exists'))
+    ) {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.UPDATE, callPath);
   }
 }
@@ -1644,7 +1789,12 @@ export async function inviteParticipantToCallDoc(callId: string, newUid: string)
   }
 }
 
-export async function leaveMultiCallSessionDoc(call: CallSessionDoc, uid: string): Promise<void> {
+export async function leaveMultiCallSessionDoc(
+  call: CallSessionDoc,
+  uid: string,
+  explicitReason?: CallEndReason
+): Promise<void> {
+  if (call.status === 'ended') return;
   const callPath = `calls/${call.id}`;
   const remainingActive = (call.activeParticipantIds || []).filter((id) => id !== uid);
   const shouldEnd =
@@ -1652,11 +1802,20 @@ export async function leaveMultiCallSessionDoc(call: CallSessionDoc, uid: string
       ? true
       : remainingActive.length === 0 || (call.callerId === uid && call.status === 'ringing');
 
+  const endReason: CallEndReason =
+    explicitReason ||
+    (call.status === 'ringing'
+      ? call.callerId === uid
+        ? 'cancelled'
+        : 'declined'
+      : 'hangup');
+
   try {
     if (shouldEnd) {
       await updateDoc(doc(db, 'calls', call.id), {
         activeParticipantIds: remainingActive,
         status: 'ended',
+        endReason,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -1666,8 +1825,113 @@ export async function leaveMultiCallSessionDoc(call: CallSessionDoc, uid: string
       });
     }
   } catch (error) {
+    // Gracefully ignore terminal-state lock if peer already ended simultaneously
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (msg.includes('permission') || msg.includes('insufficient')) {
+      const latest = await getDoc(doc(db, 'calls', call.id)).catch(() => null);
+      if (latest?.exists() && (latest.data() as CallSessionDoc).status === 'ended') {
+        return;
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, callPath);
   }
+
+  if (shouldEnd) {
+    const others = (call.participantIds || [call.callerId, call.calleeId]).filter(
+      (id) => id && id !== uid
+    );
+    if (others.length > 0) {
+      const eventType =
+        endReason === 'missed'
+          ? 'call:missed'
+          : endReason === 'expired'
+          ? 'call:expired'
+          : 'call:cancelled';
+      void dispatchBackgroundPush({
+        kind: 'call',
+        eventType,
+        eventId: `call:end:${call.id}:${endReason}`,
+        callId: call.id,
+        recipientUids: others,
+        mode: call.mode,
+      });
+    }
+  }
+}
+
+export async function declineCallById(callId: string, uid: string): Promise<void> {
+  const snap = await getDocFromServer(doc(db, 'calls', callId)).catch(() =>
+    getDoc(doc(db, 'calls', callId))
+  );
+  if (!snap.exists()) return;
+  const call = snap.data() as CallSessionDoc;
+  if (call.status === 'ended') return;
+  await leaveMultiCallSessionDoc(call, uid, 'declined');
+}
+
+export async function expireStaleRingingCall(
+  call: CallSessionDoc,
+  reason: CallEndReason = 'missed'
+): Promise<void> {
+  if (call.status !== 'ringing') return;
+  try {
+    await updateDoc(doc(db, 'calls', call.id), {
+      status: 'ended',
+      endReason: reason,
+      updatedAt: serverTimestamp(),
+    });
+    const others = (call.participantIds || [call.callerId, call.calleeId]).filter(Boolean);
+    if (others.length > 0) {
+      void dispatchBackgroundPush({
+        kind: 'call',
+        eventType: reason === 'missed' ? 'call:missed' : 'call:expired',
+        eventId: `call:end:${call.id}:${reason}`,
+        callId: call.id,
+        recipientUids: others,
+        mode: call.mode,
+      });
+    }
+  } catch {
+    // Ignore concurrent call state updates
+  }
+}
+
+export async function syncMissedStateFromServer(uid: string): Promise<{
+  calls: CallSessionDoc[];
+  conversationIds: string[];
+}> {
+  const convIds: string[] = [];
+  const callMap = new Map<string, CallSessionDoc>();
+
+  try {
+    const [convSnap, callerSnap, calleeSnap, partSnap] = await Promise.all([
+      getDocsFromServer(query(collection(db, 'conversations'), where('participants', 'array-contains', uid))),
+      getDocsFromServer(query(collection(db, 'calls'), where('callerId', '==', uid))),
+      getDocsFromServer(query(collection(db, 'calls'), where('calleeId', '==', uid))),
+      getDocsFromServer(query(collection(db, 'calls'), where('participantIds', 'array-contains', uid))),
+    ]);
+
+    convSnap.forEach((d) => convIds.push(d.id));
+    for (const s of [callerSnap, calleeSnap, partSnap]) {
+      s.forEach((d) => callMap.set(d.id, d.data() as CallSessionDoc));
+    }
+
+    // Also pull latest encrypted message heads for active conversations if needed
+    await Promise.all(
+      convIds.slice(0, 12).map((cid) =>
+        getDocsFromServer(
+          query(collection(db, 'conversations', cid, 'messages'), where('recipientId', '==', uid))
+        ).catch(() => null)
+      )
+    );
+  } catch {
+    // Offline or fallback to cached Firestore snapshots
+  }
+
+  return {
+    calls: Array.from(callMap.values()),
+    conversationIds: convIds,
+  };
 }
 
 export async function updateCallRelayDoc(callId: string, relayOnly: boolean): Promise<void> {
@@ -1682,11 +1946,15 @@ export async function updateCallRelayDoc(callId: string, relayOnly: boolean): Pr
   }
 }
 
-export async function endCallSessionDoc(callId: string): Promise<void> {
+export async function endCallSessionDoc(
+  callId: string,
+  endReason: CallEndReason = 'hangup'
+): Promise<void> {
   const callPath = `calls/${callId}`;
   try {
     await updateDoc(doc(db, 'calls', callId), {
       status: 'ended',
+      endReason,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

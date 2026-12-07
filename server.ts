@@ -5,6 +5,17 @@ import fs from 'fs';
 import crypto from 'crypto';
 import zlib from 'zlib';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  authorizePushDispatch,
+  dispatchPushToRecipients,
+  getOrCreateVapidConfig,
+  initPushStore,
+  type PushNotifyBody,
+  registerPushDevice,
+  unregisterPushDevice,
+  verifyFirebaseIdToken,
+  type WebPushSubscriptionPayload,
+} from './serverPush.ts';
 
 interface PendingUpload {
   attachmentId: string;
@@ -24,6 +35,7 @@ interface PendingUpload {
 const PORT = Number(process.env.PORT || 3000);
 const UPLOADS_DIR = path.resolve(process.cwd(), '.relayline-uploads');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+initPushStore(UPLOADS_DIR);
 let isProdStaticMode = false;
 
 function getCurrentAppVersion(): { buildId: string; builtAt: string | null } {
@@ -96,7 +108,7 @@ app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-chunk-index');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-chunk-index');
   }
   if (req.method === 'OPTIONS') {
     res.status(204).end();
@@ -113,6 +125,8 @@ app.use((req, res, next) => {
   if (
     req.path === '/sw.js' ||
     req.path === '/dev-sw.js' ||
+    req.path === '/sw-notifications.js' ||
+    req.path === '/firebase-messaging-sw.js' ||
     req.path === '/registerSW.js' ||
     req.path === '/manifest.webmanifest' ||
     req.path === '/version.json' ||
@@ -123,7 +137,12 @@ app.use((req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    if (req.path === '/sw.js' || req.path === '/dev-sw.js') {
+    if (
+      req.path === '/sw.js' ||
+      req.path === '/dev-sw.js' ||
+      req.path === '/sw-notifications.js' ||
+      req.path === '/firebase-messaging-sw.js'
+    ) {
       res.setHeader('Service-Worker-Allowed', '/');
     }
   }
@@ -273,6 +292,84 @@ app.get('/api/gifs', async (req, res) => {
   } catch {
     res.json({ items: [], query: rawQuery });
   }
+});
+
+// === Authenticated Push Notification Endpoints (FCM HTTP v1 + Standard Web Push VAPID) ===
+
+app.get('/api/push/vapid-public-key', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  const vapid = getOrCreateVapidConfig();
+  res.json({ publicKey: vapid.publicKey });
+});
+
+app.post('/api/push/register', async (req, res) => {
+  const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+  if (!authResult.user) {
+    res.status(authResult.status).json({ error: authResult.error || 'Unauthorized' });
+    return;
+  }
+
+  const body = req.body as {
+    tokenId?: string;
+    tokenType?: 'fcm' | 'webpush' | 'hybrid';
+    fcmToken?: string;
+    webPushSubscription?: WebPushSubscriptionPayload;
+    platform?: string;
+  };
+
+  const registered = registerPushDevice(authResult.user.uid, body || {});
+  if (!registered.ok) {
+    res.status(400).json({ error: registered.error || 'Invalid push registration payload' });
+    return;
+  }
+
+  res.status(200).json({ ok: true });
+});
+
+app.post('/api/push/unregister', async (req, res) => {
+  const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+  if (!authResult.user) {
+    res.status(authResult.status).json({ error: authResult.error || 'Unauthorized' });
+    return;
+  }
+
+  const tokenId = typeof (req.body as { tokenId?: unknown })?.tokenId === 'string'
+    ? (req.body as { tokenId: string }).tokenId
+    : '';
+  if (!tokenId) {
+    res.status(400).json({ error: 'tokenId is required' });
+    return;
+  }
+
+  const removed = unregisterPushDevice(authResult.user.uid, tokenId);
+  res.status(200).json({ ok: true, removed });
+});
+
+app.post('/api/push/notify', async (req, res) => {
+  const authResult = await verifyFirebaseIdToken(req.headers.authorization);
+  if (!authResult.user || !authResult.idToken) {
+    res.status(authResult.status).json({ error: authResult.error || 'Unauthorized' });
+    return;
+  }
+
+  const body = (req.body || {}) as PushNotifyBody;
+  const authz = await authorizePushDispatch(authResult.user.uid, authResult.idToken, body);
+  if (!authz.ok) {
+    res.status(authz.status).json({ error: authz.error || 'Forbidden' });
+    return;
+  }
+
+  const result = await dispatchPushToRecipients(
+    authResult.user.uid,
+    authz.allowedRecipients,
+    body
+  );
+  res.status(200).json({
+    ok: true,
+    sent: result.sent,
+    pruned: result.pruned,
+    attemptedDevices: result.attemptedDevices,
+  });
 });
 
 // Upload custom avatar / group photo (returns URL stored on Firestore profile or group)

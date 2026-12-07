@@ -166,11 +166,32 @@
         "calleeStreamToken": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[a-zA-Z0-9_]+$" },
         "mode": { "type": "string", "enum": ["audio", "video"] },
         "status": { "type": "string", "enum": ["ringing", "active", "ended"] },
+        "endReason": { "type": "string", "enum": ["hangup", "declined", "missed", "expired", "cancelled"] },
+        "expiresAtMs": { "type": "number", "description": "Epoch ms after which an unanswered ringing call expires automatically" },
         "relayOnly": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "callerId", "calleeId", "roomToken", "callerStreamToken", "calleeStreamToken", "mode", "status", "relayOnly", "createdAt", "updatedAt"]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "Device-level FCM and/or Web Push VAPID registration owned exclusively by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tokenType": { "type": "string", "enum": ["fcm", "webpush", "hybrid"] },
+        "fcmToken": { "type": "string", "maxLength": 512 },
+        "webPushEndpoint": { "type": "string", "maxLength": 1000 },
+        "webPushP256dh": { "type": "string", "maxLength": 256 },
+        "webPushAuth": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "maxLength": 64 },
+        "permissionState": { "type": "string", "enum": ["granted", "default", "denied", "unsupported"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "tokenType", "platform", "permissionState", "createdAt", "updatedAt"]
     },
     "CallSignal": {
       "title": "CallSignal",
@@ -221,6 +242,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateAccount" },
       "description": "Owner-only PII (email) and private call preferences."
+    },
+    "/users/{userId}/pushTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/PushToken" },
+      "description": "Owner-only registered device FCM and Web Push endpoints."
     },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },

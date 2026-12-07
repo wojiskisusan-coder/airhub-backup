@@ -76,9 +76,33 @@ let unlockListenersAttached = false;
 let activeRingCleanup: (() => void) | null = null;
 let activeRingbackCleanup: (() => void) | null = null;
 let activePreviewCleanup: (() => void) | null = null;
+let activeRingSessionSeq = 0;
+const lastChimePlayedAt = new Map<string, number>();
 const wavUrlCache = new Map<string, string>();
 const decodedBufferCache = new Map<string, AudioBuffer>();
 const decodingPromises = new Map<string, Promise<AudioBuffer | null>>();
+
+export interface VibrationCapabilities {
+  supported: boolean;
+  visible: boolean;
+  userActivated: boolean;
+}
+
+export function getVibrationCapabilities(): VibrationCapabilities {
+  if (typeof navigator === 'undefined') {
+    return { supported: false, visible: false, userActivated: false };
+  }
+  const supported = typeof navigator.vibrate === 'function';
+  const visible = typeof document === 'undefined' ? true : document.visibilityState === 'visible';
+  const navWithActivation = navigator as Navigator & {
+    userActivation?: { hasBeenActive?: boolean; isActive?: boolean };
+  };
+  const userActivated =
+    navWithActivation.userActivation !== undefined
+      ? Boolean(navWithActivation.userActivation.hasBeenActive || navWithActivation.userActivation.isActive)
+      : audioUnlocked;
+  return { supported, visible, userActivated };
+}
 
 function recordSoundEvent(entry: SoundEventEntry): void {
   if (typeof window === 'undefined') return;
@@ -243,7 +267,12 @@ function getAudioContext(): AudioContext | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return null;
   if (!sharedAudioCtx) {
-    sharedAudioCtx = new Ctx();
+    sharedAudioCtx = new Ctx({ latencyHint: 'interactive' });
+    sharedAudioCtx.addEventListener?.('statechange', () => {
+      if (sharedAudioCtx?.state === 'running') {
+        audioUnlocked = true;
+      }
+    });
   }
   if (sharedAudioCtx.state === 'suspended') {
     void sharedAudioCtx.resume().catch(() => {});
@@ -313,6 +342,18 @@ export function installAudioUnlockListeners(): void {
   window.addEventListener('keydown', unlock, { passive: true });
   window.addEventListener('touchstart', unlock, { passive: true });
   window.addEventListener('click', unlock, { passive: true });
+  window.addEventListener('pagehide', () => {
+    stopIncomingCallRing();
+    stopOutgoingRingback();
+  });
+
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      if (sharedAudioCtx && sharedAudioCtx.state === 'suspended' && audioUnlocked) {
+        void sharedAudioCtx.resume().catch(() => {});
+      }
+    });
+  }
 }
 
 export function isAudioReady(): boolean {
@@ -393,12 +434,16 @@ export async function clearCustomRingtone(uid: string): Promise<void> {
   }
 }
 
-export function triggerVibration(pattern: number | number[]): void {
-  if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+export function triggerVibration(pattern: number | number[]): boolean {
+  const caps = getVibrationCapabilities();
+  if (!caps.supported) return false;
+  // Android Chrome blocks navigator.vibrate() on background/hidden tabs or without prior user activation;
+  // background vibration must be supplied via ServiceWorker showNotification({ vibrate }).
+  if (!caps.visible || !caps.userActivated) return false;
   try {
-    navigator.vibrate(pattern);
+    return Boolean(navigator.vibrate(pattern));
   } catch {
-    // ignore browser restrictions
+    return false;
   }
 }
 
@@ -442,6 +487,16 @@ function playSynthNotes(ctx: AudioContext, notes: SynthNoteSpec[]): void {
   }
 }
 
+function releaseAudioElement(el: HTMLAudioElement): void {
+  try {
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+  } catch {
+    // ignore
+  }
+}
+
 async function playMp3OneShotOrFallback(
   kind: SoundEventEntry['kind'],
   assetUrl: string,
@@ -450,23 +505,12 @@ async function playMp3OneShotOrFallback(
   fallbackNotes: SynthNoteSpec[],
   volume = 0.85
 ): Promise<void> {
-  if (typeof Audio !== 'undefined') {
-    try {
-      const el = new Audio(assetUrl);
-      el.volume = volume;
-      await el.play();
-      recordSoundEvent({
-        kind,
-        playedAt: Date.now(),
-        method: 'mp3-html-audio',
-        assetUrl,
-      });
-      return;
-    } catch {
-      // Try decoded Web Audio buffer next
-    }
-  }
+  const now = Date.now();
+  const prev = lastChimePlayedAt.get(kind) || 0;
+  if (now - prev < 350) return;
+  lastChimePlayedAt.set(kind, now);
 
+  // Prefer Web Audio API first so short notification chimes mix cleanly without seizing MediaSession/AudioFocus from YouTube or music players
   const ctx = getAudioContext();
   if (ctx) {
     if (ctx.state === 'suspended') {
@@ -485,6 +529,14 @@ async function playMp3OneShotOrFallback(
         gain.gain.value = volume;
         src.connect(gain);
         gain.connect(ctx.destination);
+        src.onended = () => {
+          try {
+            src.disconnect();
+            gain.disconnect();
+          } catch {
+            // ignore
+          }
+        };
         src.start();
         recordSoundEvent({
           kind,
@@ -494,6 +546,25 @@ async function playMp3OneShotOrFallback(
         });
         return;
       }
+    }
+  }
+
+  if (typeof Audio !== 'undefined') {
+    try {
+      const el = new Audio(assetUrl);
+      el.volume = volume;
+      el.onended = () => releaseAudioElement(el);
+      el.onerror = () => releaseAudioElement(el);
+      await el.play();
+      recordSoundEvent({
+        kind,
+        playedAt: Date.now(),
+        method: 'mp3-html-audio',
+        assetUrl,
+      });
+      return;
+    } catch {
+      // Fall back to synthesized WAV/WebAudio below
     }
   }
 
@@ -528,6 +599,7 @@ async function playOneShotSound(
     try {
       const el = new Audio(wavUrl);
       el.volume = volume;
+      el.onended = () => releaseAudioElement(el);
       await el.play();
       recordSoundEvent({ kind, playedAt: Date.now(), method: 'html-audio' });
       return;
@@ -541,9 +613,10 @@ async function playOneShotSound(
 
 export function playMessageNotificationChime(
   soundEnabled: boolean,
-  vibrationEnabled: boolean
+  vibrationEnabled: boolean,
+  skipVibration = false
 ): void {
-  if (vibrationEnabled) {
+  if (vibrationEnabled && !skipVibration) {
     triggerVibration([160, 70, 160]);
   }
   if (!soundEnabled) return;
@@ -619,9 +692,11 @@ export function playCallEndedTone(soundEnabled: boolean): void {
 }
 
 export function stopIncomingCallRing(): void {
+  activeRingSessionSeq += 1;
   if (activeRingCleanup) {
-    activeRingCleanup();
+    const fn = activeRingCleanup;
     activeRingCleanup = null;
+    fn();
   }
   stopVibration();
 }
@@ -688,6 +763,7 @@ export async function startIncomingCallRing(
   options: StartRingOptions
 ): Promise<() => void> {
   stopIncomingCallRing();
+  const sessionSeq = ++activeRingSessionSeq;
 
   const callMode = options.callMode || 'audio';
   const eventKind = callMode === 'video' ? 'incoming-video-ring' : 'incoming-call-ring';
@@ -695,35 +771,24 @@ export async function startIncomingCallRing(
   let cancelled = false;
   let audioEl: HTMLAudioElement | null = null;
   let bufferSource: AudioBufferSourceNode | null = null;
+  let bufferGain: GainNode | null = null;
   let customObjectUrl: string | null = null;
   let synthTimer: number | null = null;
   let vibrateTimer: number | null = null;
   let gestureRetryHandler: (() => void) | null = null;
 
-  if (typeof navigator !== 'undefined' && navigator.mediaSession) {
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: 'AirHub Incoming Call',
-        artist: 'Telephony & Intercom',
-        album: 'AirHub Call Ringtone',
-      });
-      navigator.mediaSession.playbackState = 'playing';
-    } catch {
-      // ignore
-    }
-  }
+  const isStale = () => cancelled || sessionSeq !== activeRingSessionSeq;
 
   const cleanup = () => {
     cancelled = true;
-    if (typeof navigator !== 'undefined' && navigator.mediaSession) {
-      try {
-        navigator.mediaSession.playbackState = 'none';
-      } catch {
-        // ignore
-      }
+    if (synthTimer !== null) {
+      window.clearInterval(synthTimer);
+      synthTimer = null;
     }
-    if (synthTimer !== null) window.clearInterval(synthTimer);
-    if (vibrateTimer !== null) window.clearInterval(vibrateTimer);
+    if (vibrateTimer !== null) {
+      window.clearInterval(vibrateTimer);
+      vibrateTimer = null;
+    }
     if (gestureRetryHandler && typeof window !== 'undefined') {
       window.removeEventListener('pointerdown', gestureRetryHandler);
       window.removeEventListener('keydown', gestureRetryHandler);
@@ -738,9 +803,16 @@ export async function startIncomingCallRing(
       }
       bufferSource = null;
     }
+    if (bufferGain) {
+      try {
+        bufferGain.disconnect();
+      } catch {
+        // ignore
+      }
+      bufferGain = null;
+    }
     if (audioEl) {
-      audioEl.pause();
-      audioEl.src = '';
+      releaseAudioElement(audioEl);
       audioEl = null;
     }
     if (customObjectUrl) {
@@ -756,7 +828,7 @@ export async function startIncomingCallRing(
   if (options.vibrationEnabled) {
     triggerVibration([500, 300, 500, 800]);
     vibrateTimer = window.setInterval(() => {
-      if (!cancelled) {
+      if (!isStale()) {
         triggerVibration([500, 300, 500, 800]);
       }
     }, 2350);
@@ -767,7 +839,10 @@ export async function startIncomingCallRing(
 
     if (options.preset === 'device-custom') {
       const stored = await loadCustomRingtone(options.uid);
-      if (cancelled) return cleanup;
+      if (isStale()) {
+        cleanup();
+        return cleanup;
+      }
       if (stored?.blob) {
         customObjectUrl = URL.createObjectURL(stored.blob);
         audioEl = new Audio(customObjectUrl);
@@ -775,72 +850,86 @@ export async function startIncomingCallRing(
         audioEl.volume = 0.92;
         try {
           await audioEl.play();
+          if (isStale()) {
+            cleanup();
+            return cleanup;
+          }
           audioStarted = true;
           options.onAutoplayBlocked?.(false);
           recordSoundEvent({ kind: eventKind, playedAt: Date.now(), method: 'html-audio' });
         } catch {
-          options.onAutoplayBlocked?.(true);
+          if (!isStale()) options.onAutoplayBlocked?.(true);
         }
       }
     } else if (options.preset === 'glass-chime') {
-      if (typeof Audio !== 'undefined') {
-        audioEl = new Audio(GLASS_CHIME_CALL_RINGTONE_URL);
-        audioEl.loop = true;
-        audioEl.volume = 0.92;
-        try {
-          await audioEl.play();
-          if (!cancelled) {
+      // Prefer Web Audio API first so incoming ringtones do NOT hijack OS MediaSession controls or behave like a music player
+      const ctx = getAudioContext();
+      if (ctx) {
+        if (ctx.state === 'suspended') {
+          try {
+            await ctx.resume();
+          } catch {
+            // ignore
+          }
+        }
+        if (isStale()) {
+          cleanup();
+          return cleanup;
+        }
+        if (ctx.state === 'running') {
+          const buf = await loadDecodedAudioBuffer(GLASS_CHIME_CALL_RINGTONE_URL);
+          if (isStale()) {
+            cleanup();
+            return cleanup;
+          }
+          if (buf) {
+            const src = ctx.createBufferSource();
+            const gain = ctx.createGain();
+            src.buffer = buf;
+            src.loop = true;
+            gain.gain.value = 0.9;
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            src.start();
+            bufferSource = src;
+            bufferGain = gain;
             audioStarted = true;
             options.onAutoplayBlocked?.(false);
             recordSoundEvent({
               kind: eventKind,
               playedAt: Date.now(),
-              method: 'mp3-html-audio',
+              method: 'mp3-webaudio',
               assetUrl: GLASS_CHIME_CALL_RINGTONE_URL,
             });
           }
-        } catch {
-          // Try decoded WebAudio buffer next before reporting blocked
         }
       }
 
-      if (!audioStarted && !cancelled) {
-        const ctx = getAudioContext();
-        if (ctx) {
-          if (ctx.state === 'suspended') {
-            try {
-              await ctx.resume();
-            } catch {
-              // ignore
-            }
+      if (!audioStarted && !isStale() && typeof Audio !== 'undefined') {
+        audioEl = new Audio(GLASS_CHIME_CALL_RINGTONE_URL);
+        audioEl.loop = true;
+        audioEl.volume = 0.92;
+        try {
+          await audioEl.play();
+          if (isStale()) {
+            cleanup();
+            return cleanup;
           }
-          if (ctx.state === 'running') {
-            const buf = await loadDecodedAudioBuffer(GLASS_CHIME_CALL_RINGTONE_URL);
-            if (buf && !cancelled) {
-              const src = ctx.createBufferSource();
-              const gain = ctx.createGain();
-              src.buffer = buf;
-              src.loop = true;
-              gain.gain.value = 0.9;
-              src.connect(gain);
-              gain.connect(ctx.destination);
-              src.start();
-              bufferSource = src;
-              audioStarted = true;
-              options.onAutoplayBlocked?.(false);
-              recordSoundEvent({
-                kind: eventKind,
-                playedAt: Date.now(),
-                method: 'mp3-webaudio',
-                assetUrl: GLASS_CHIME_CALL_RINGTONE_URL,
-              });
-            }
-          }
+          audioStarted = true;
+          options.onAutoplayBlocked?.(false);
+          recordSoundEvent({
+            kind: eventKind,
+            playedAt: Date.now(),
+            method: 'mp3-html-audio',
+            assetUrl: GLASS_CHIME_CALL_RINGTONE_URL,
+          });
+        } catch {
+          // Reported as blocked below with gesture retry handler
         }
       }
     }
 
-    if (!audioStarted && !cancelled && options.preset !== 'glass-chime') {
+    if (!audioStarted && !isStale() && options.preset !== 'glass-chime') {
       const fallbackPreset: Exclude<RingtonePreset, 'device-custom'> =
         options.preset === 'device-custom' ? 'glass-chime' : options.preset;
       const spec = getRingNotesForPreset(fallbackPreset, callMode);
@@ -853,6 +942,10 @@ export async function startIncomingCallRing(
           // handled below
         }
       }
+      if (isStale()) {
+        cleanup();
+        return cleanup;
+      }
 
       if (ctx && ctx.state === 'running') {
         options.onAutoplayBlocked?.(false);
@@ -861,7 +954,7 @@ export async function startIncomingCallRing(
         audioStarted = true;
 
         synthTimer = window.setInterval(() => {
-          if (cancelled) return;
+          if (isStale()) return;
           const c = getAudioContext();
           if (c && c.state === 'running') {
             playSynthNotes(c, spec.notes);
@@ -879,21 +972,27 @@ export async function startIncomingCallRing(
           audioEl.volume = 0.85;
           try {
             await audioEl.play();
+            if (isStale()) {
+              cleanup();
+              return cleanup;
+            }
             audioStarted = true;
             options.onAutoplayBlocked?.(false);
             recordSoundEvent({ kind: eventKind, playedAt: Date.now(), method: 'html-audio' });
           } catch {
-            options.onAutoplayBlocked?.(true);
-            recordSoundEvent({ kind: eventKind, playedAt: Date.now(), method: 'blocked' });
+            if (!isStale()) {
+              options.onAutoplayBlocked?.(true);
+              recordSoundEvent({ kind: eventKind, playedAt: Date.now(), method: 'blocked' });
+            }
           }
-        } else {
+        } else if (!isStale()) {
           options.onAutoplayBlocked?.(true);
           recordSoundEvent({ kind: eventKind, playedAt: Date.now(), method: 'blocked' });
         }
       }
     }
 
-    if (!audioStarted && !cancelled) {
+    if (!audioStarted && !isStale()) {
       options.onAutoplayBlocked?.(true);
       recordSoundEvent({
         kind: eventKind,
@@ -904,12 +1003,16 @@ export async function startIncomingCallRing(
 
       if (typeof window !== 'undefined') {
         gestureRetryHandler = () => {
-          if (cancelled) return;
+          if (isStale()) return;
           unlockAudioEngine();
           if (audioEl) {
             void audioEl
               .play()
               .then(() => {
+                if (isStale()) {
+                  if (audioEl) releaseAudioElement(audioEl);
+                  return;
+                }
                 options.onAutoplayBlocked?.(false);
                 recordSoundEvent({
                   kind: eventKind,

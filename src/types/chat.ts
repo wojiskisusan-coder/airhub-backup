@@ -219,6 +219,8 @@ export interface DecryptedGroupMessage {
   attachment?: AttachmentMeta;
 }
 
+export type CallEndReason = 'hangup' | 'declined' | 'missed' | 'expired' | 'cancelled';
+
 export interface CallSessionDoc {
   id: string;
   callerId: string;
@@ -233,7 +235,23 @@ export interface CallSessionDoc {
   calleeStreamToken: string;
   mode: 'audio' | 'video';
   status: 'ringing' | 'active' | 'ended';
+  endReason?: CallEndReason;
+  expiresAtMs?: number;
   relayOnly: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface PushTokenDoc {
+  id: string;
+  uid: string;
+  tokenType: 'fcm' | 'webpush' | 'hybrid';
+  fcmToken?: string;
+  webPushEndpoint?: string;
+  webPushP256dh?: string;
+  webPushAuth?: string;
+  platform: string;
+  permissionState: NotificationPermission | 'unsupported';
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

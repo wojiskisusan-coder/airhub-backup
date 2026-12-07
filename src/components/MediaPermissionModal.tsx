@@ -18,6 +18,8 @@ import {
   getNotificationPermissionState,
   requestPushNotificationPermission,
 } from '../lib/notificationEngine';
+import { auth } from '../lib/firebase';
+import { syncPushSubscription } from '../lib/fcmClient';
 import { unlockAudioEngine } from '../lib/ringtoneEngine';
 import { MediaDeviceChoices } from '../types/chat';
 import { Button } from './ui/button';
@@ -129,7 +131,14 @@ export const MediaPermissionModal: React.FC<MediaPermissionModalProps> = ({
     stopPreview();
 
     if (startupSetup && getNotificationPermissionState() === 'default') {
-      await requestPushNotificationPermission().catch(() => 'default' as NotificationPermission);
+      const notifRes = await requestPushNotificationPermission().catch(
+        () => 'default' as NotificationPermission
+      );
+      if (notifRes === 'granted' && auth.currentUser) {
+        void syncPushSubscription({ user: auth.currentUser, forceRefresh: true });
+      }
+    } else if (getNotificationPermissionState() === 'granted' && auth.currentUser) {
+      void syncPushSubscription({ user: auth.currentUser });
     }
 
     const result = await requestDeviceMedia({

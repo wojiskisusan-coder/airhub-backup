@@ -1,4 +1,10 @@
-import { playMessageNotificationChime, RingtonePreset, triggerVibration } from './ringtoneEngine';
+import {
+  getVibrationCapabilities,
+  isAudioReady,
+  playMessageNotificationChime,
+  RingtonePreset,
+  triggerVibration,
+} from './ringtoneEngine';
 
 export type AlertCycleFrequency = 'off' | 'hourly' | 'daily';
 export type AlertCycleMode = 'both' | 'unread-only' | 'quiet-only';
@@ -203,11 +209,27 @@ export async function clearNotificationsByTag(tag: string): Promise<void> {
   }
 }
 
+const recentlyDeliveredTags = new Map<string, number>();
+
 export async function deliverPushNotification(
-  payload: AirHubNotificationPayload,
+  payload: AirHubNotificationPayload & { dedupeKey?: string },
   onClickInPage?: (data: AirHubNotificationData) => void
 ): Promise<boolean> {
   if (getNotificationPermissionState() !== 'granted') return false;
+
+  if (payload.dedupeKey) {
+    const now = Date.now();
+    const prev = recentlyDeliveredTags.get(payload.dedupeKey);
+    if (typeof prev === 'number' && now - prev < 60_000) {
+      return false;
+    }
+    recentlyDeliveredTags.set(payload.dedupeKey, now);
+    if (recentlyDeliveredTags.size > 150) {
+      for (const [k, ts] of recentlyDeliveredTags.entries()) {
+        if (now - ts > 60_000) recentlyDeliveredTags.delete(k);
+      }
+    }
+  }
 
   const reg = await getReadySwRegistration();
   const options: NotificationOptions & {
@@ -222,7 +244,7 @@ export async function deliverPushNotification(
     renotify: payload.renotify ?? true,
     requireInteraction: payload.requireInteraction ?? false,
     silent: payload.silent ?? false,
-    vibrate: payload.vibrate ?? [140, 60, 140],
+    vibrate: payload.silent ? undefined : (payload.vibrate ?? [140, 60, 140]),
     data: payload.data,
     actions: payload.actions,
   };
@@ -344,10 +366,26 @@ export function releaseWakeLock(tag: string): void {
   void syncWakeLockState();
 }
 
+export function getNotificationEnvironmentStatus(): {
+  permission: NotificationPermission | 'unsupported';
+  audioReady: boolean;
+  vibrationSupported: boolean;
+  vibrationBlockedByVisibilityOrGesture: boolean;
+} {
+  const vib = getVibrationCapabilities();
+  return {
+    permission: getNotificationPermissionState(),
+    audioReady: isAudioReady(),
+    vibrationSupported: vib.supported,
+    vibrationBlockedByVisibilityOrGesture: vib.supported && (!vib.visible || !vib.userActivated),
+  };
+}
+
 export function wakeDeviceForAlert(params: {
   title: string;
   kind: 'call' | 'message';
   vibrationEnabled?: boolean;
+  skipVibration?: boolean;
   durationMs?: number;
 }): void {
   installWakeVisibilityListeners();
@@ -358,7 +396,7 @@ export function wakeDeviceForAlert(params: {
     window.setTimeout(() => releaseWakeLock(wakeTag), ttl);
   }
 
-  if (params.vibrationEnabled !== false) {
+  if (params.vibrationEnabled !== false && !params.skipVibration) {
     triggerVibration(params.kind === 'call' ? [500, 250, 500, 250, 500] : [160, 70, 160]);
   }
 
