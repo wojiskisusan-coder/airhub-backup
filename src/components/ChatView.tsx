@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCheck,
   ChevronDown,
+  Copy,
   FileText,
   FileUp,
   Headphones,
@@ -16,31 +17,39 @@ import {
   MoreVertical,
   Paperclip,
   Phone,
+  Reply,
   Send,
   ShieldAlert,
   Smile,
+  SmilePlus,
   Square,
+  Trash2,
   UserSquare2,
   Video,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { toast } from 'sonner';
-import { DecryptedMessage, UserPublicProfile } from '../types/chat';
+import { DecryptedMessage, ReplyQuote, UserPublicProfile } from '../types/chat';
 import { AirHubThemeId } from '../lib/chatThemes';
-import { formatAppError } from '../lib/firebase';
-import { encodeGifMessage, GifItem, parseGifMessage } from '../lib/gifLibrary';
+import { formatAppError, makeConversationId } from '../lib/firebase';
+import { encodeGifMessage, formatMessagePreviewText, GifItem, parseGifMessage } from '../lib/gifLibrary';
+import { isJumboEmojiOnly } from '../lib/iosEmoji';
 import { loadNotificationPrefs } from '../lib/notificationEngine';
 import { playMessageSentChime, unlockAudioEngine } from '../lib/ringtoneEngine';
 import {
+  deleteConversationMessage,
   realtimeClient,
   sendEncryptedAttachmentWithProgress,
   sendEncryptedTextMessage,
   sendTypingStateFirestore,
+  toggleConversationMessageReaction,
 } from '../lib/realtimeClient';
 import { AttachmentCard } from './AttachmentCard';
 import { ExpressionTray } from './ExpressionTray';
 import { GifMessageBubble } from './GifMessageBubble';
+import { RichEmojiComposer, RichEmojiComposerHandle } from './RichEmojiComposer';
+import { IosEmojiImg, RichEmojiText } from './RichEmojiText';
 import { VerifiedBadge } from './VerifiedBadge';
 import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
 import { Button } from './ui/button';
@@ -56,6 +65,7 @@ interface ChatViewProps {
   chatTheme: AirHubThemeId;
   isPeerOnline: boolean;
   isPeerTyping: boolean;
+  peerActivity?: 'idle' | 'typing' | 'recording';
   showInfoDrawer: boolean;
   contacts?: UserPublicProfile[];
   onToggleInfoDrawer: () => void;
@@ -81,6 +91,8 @@ function formatDateBadge(ms: number): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
 export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   peer,
@@ -90,6 +102,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   chatTheme,
   isPeerOnline,
   isPeerTyping,
+  peerActivity = 'idle',
   showInfoDrawer,
   contacts = [],
   onToggleInfoDrawer,
@@ -108,6 +121,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<ReplyQuote | null>(null);
+  const [actionMessageId, setActionMessageId] = useState<string | null>(null);
 
   const [pollOpen, setPollOpen] = useState(false);
   const [pollQuestion, setPollQuestion] = useState('');
@@ -117,6 +132,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [contactShareOpen, setContactShareOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<RichEmojiComposerHandle | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -125,8 +141,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const recordedChunksRef = useRef<Blob[]>([]);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const typingStopTimerRef = useRef<number | null>(null);
+  const recordingHeartbeatRef = useRef<number | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
   const lastFirestoreTypingAtRef = useRef<number>(0);
+
+  const effectiveActivity: 'idle' | 'typing' | 'recording' =
+    peerActivity !== 'idle' ? peerActivity : isPeerTyping ? 'typing' : 'idle';
 
   const scrollToBottom = (smooth = true) => {
     scrollRef.current?.scrollTo({
@@ -137,17 +157,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   useEffect(() => {
     scrollToBottom(true);
-  }, [messages.length, peer.uid, isPeerTyping]);
+  }, [messages.length, peer.uid, effectiveActivity]);
 
   useEffect(() => {
     return () => {
       if (typingStopTimerRef.current) {
         window.clearTimeout(typingStopTimerRef.current);
       }
+      if (recordingHeartbeatRef.current) {
+        window.clearInterval(recordingHeartbeatRef.current);
+        recordingHeartbeatRef.current = null;
+      }
       realtimeClient.send('typing:state', { targetId: null, peerId: peer.uid });
       if (lastFirestoreTypingAtRef.current > 0) {
         lastFirestoreTypingAtRef.current = 0;
-        void sendTypingStateFirestore(currentUser.uid, peer.uid, false);
+        void sendTypingStateFirestore(currentUser.uid, peer.uid, false, 'typing');
+        void sendTypingStateFirestore(currentUser.uid, peer.uid, false, 'recording');
       }
     };
   }, [currentUser.uid, peer.uid]);
@@ -196,7 +221,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const sendDirectText = async (body: string) => {
+  const sendDirectText = async (body: string, activeReply: ReplyQuote | null = replyingTo) => {
     const t = body.trim();
     if (!t || sending || !myPrivateKey) return false;
     unlockAudioEngine();
@@ -209,7 +234,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         peer,
         myPrivateKey,
         text: t,
+        replyTo: activeReply || undefined,
       });
+      setReplyingTo(null);
       playMessageSentChime(loadNotificationPrefs(currentUser.uid).soundEnabled);
       return true;
     } catch (err) {
@@ -223,6 +250,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const send = async () => {
     const t = text.trim();
     if (!t || sending || !myPrivateKey) return;
+    const activeReply = replyingTo;
     setText('');
     setEmojiOpen(false);
     setAttachSheetOpen(false);
@@ -233,7 +261,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     lastTypingEmitRef.current = 0;
     lastFirestoreTypingAtRef.current = 0;
     realtimeClient.send('typing:state', { targetId: null, peerId: peer.uid });
-    const ok = await sendDirectText(t);
+    const ok = await sendDirectText(t, activeReply);
     if (!ok) setText(t);
   };
 
@@ -244,7 +272,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
     setAttachSheetOpen(false);
     const caption = text.trim();
+    const activeReply = replyingTo;
     if (caption) setText('');
+    if (activeReply) setReplyingTo(null);
     const controller = new AbortController();
     let activeAttachmentId = '';
 
@@ -256,6 +286,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         peer,
         myPrivateKey,
         caption,
+        replyTo: activeReply || undefined,
         signal: controller.signal,
         onOptimisticStart: (pendingMsg) => {
           activeAttachmentId = pendingMsg.attachment?.id || '';
@@ -289,6 +320,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const emitRecordingPulse = (active: boolean) => {
+    realtimeClient.send('typing:state', {
+      targetId: active ? peer.uid : null,
+      peerId: peer.uid,
+      activity: 'recording',
+    });
+    lastFirestoreTypingAtRef.current = active ? Date.now() : 0;
+    void sendTypingStateFirestore(currentUser.uid, peer.uid, active, 'recording');
+  };
+
   const startRecording = async () => {
     setAttachSheetOpen(false);
     try {
@@ -299,6 +340,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (e.data.size > 0) recordedChunksRef.current.push(e.data);
       };
       rec.onstop = async () => {
+        if (recordingHeartbeatRef.current) {
+          window.clearInterval(recordingHeartbeatRef.current);
+          recordingHeartbeatRef.current = null;
+        }
+        emitRecordingPulse(false);
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(recordedChunksRef.current, {
           type: rec.mimeType || 'audio/webm',
@@ -311,14 +357,73 @@ export const ChatView: React.FC<ChatViewProps> = ({
       rec.start();
       recorderRef.current = rec;
       setRecording(true);
+      emitRecordingPulse(true);
+      recordingHeartbeatRef.current = window.setInterval(() => {
+        emitRecordingPulse(true);
+      }, 2200);
     } catch {
       toast.error('Microphone unavailable');
     }
   };
 
   const stopRecording = () => {
+    if (recordingHeartbeatRef.current) {
+      window.clearInterval(recordingHeartbeatRef.current);
+      recordingHeartbeatRef.current = null;
+    }
+    emitRecordingPulse(false);
     recorderRef.current?.stop();
     setRecording(false);
+  };
+
+  const handleStartReply = (m: DecryptedMessage) => {
+    const snippet = m.attachment
+      ? m.attachment.mimeType.startsWith('audio/')
+        ? 'Voice message'
+        : m.attachment.mimeType.startsWith('image/')
+        ? 'Photo'
+        : m.attachment.fileName
+      : formatMessagePreviewText(m.text);
+    setReplyingTo({
+      id: m.id,
+      senderName: m.senderId === currentUser.uid ? currentUser.displayName : peer.displayName,
+      snippet: snippet.slice(0, 140),
+    });
+    setActionMessageId(null);
+    composerRef.current?.focus();
+  };
+
+  const handleToggleReaction = async (m: DecryptedMessage, emoji: string) => {
+    setActionMessageId(null);
+    try {
+      await toggleConversationMessageReaction(
+        m.conversationId || makeConversationId(currentUser.uid, peer.uid),
+        m.id,
+        currentUser.uid,
+        emoji,
+        m.reactions?.[currentUser.uid]
+      );
+    } catch (err) {
+      toast.error(formatAppError(err, 'Unable to react'));
+    }
+  };
+
+  const handleDeleteMessage = async (m: DecryptedMessage) => {
+    setActionMessageId(null);
+    const convId = m.conversationId || makeConversationId(currentUser.uid, peer.uid);
+    const remaining = messages.filter((x) => x.id !== m.id);
+    const latestRemaining = remaining[remaining.length - 1];
+    const nextPreview = latestRemaining
+      ? latestRemaining.attachment
+        ? `[${latestRemaining.attachment.fileName}]`
+        : 'Encrypted message'
+      : 'Conversation cleared';
+    try {
+      await deleteConversationMessage(convId, m.id, nextPreview);
+      toast.success('Message deleted');
+    } catch (err) {
+      toast.error(formatAppError(err, 'Unable to delete message'));
+    }
   };
 
   const handleShareLocation = () => {
@@ -428,7 +533,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
               />
             </div>
             <div className="text-xs text-muted-foreground flex items-center gap-1 truncate">
-              {isPeerTyping ? (
+              {effectiveActivity === 'recording' ? (
+                <span className="text-primary font-semibold flex items-center gap-1">
+                  <Mic className="w-3 h-3 animate-pulse shrink-0" />
+                  <span>recording voice message…</span>
+                </span>
+              ) : effectiveActivity === 'typing' ? (
                 <span className="text-primary font-semibold">typing…</span>
               ) : (
                 <>
@@ -556,6 +666,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {groupedDates.map(({ m, showDate, isContinuation }) => {
           const mine = m.senderId === currentUser.uid;
           const gifPayload = !m.decryptionError ? parseGifMessage(m.text) : null;
+          const reactionEntries = Object.entries(m.reactions || {});
+          const reactionCounts = reactionEntries.reduce<Record<string, { count: number; mine: boolean }>>(
+            (acc, [uid, emoji]) => {
+              if (!acc[emoji]) acc[emoji] = { count: 0, mine: false };
+              acc[emoji].count += 1;
+              if (uid === currentUser.uid) acc[emoji].mine = true;
+              return acc;
+            },
+            {}
+          );
+          const actionOpen = actionMessageId === m.id;
           return (
             <React.Fragment key={m.id}>
               {showDate && (
@@ -567,77 +688,201 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
 
               <div
-                className={`msg-enter flex ${mine ? 'justify-end' : 'justify-start'} ${
-                  isContinuation ? 'mt-0.5' : 'mt-2'
-                }`}
+                className={`group/msg msg-enter relative flex flex-col ${
+                  mine ? 'items-end' : 'items-start'
+                } ${isContinuation ? 'mt-0.5' : 'mt-2'}`}
               >
-                <div
-                  style={{
-                    background: mine ? 'var(--bubble-out)' : 'var(--bubble-in)',
-                    color: mine ? 'var(--bubble-out-foreground)' : 'var(--bubble-in-foreground)',
-                  }}
-                  className={`max-w-[85%] sm:max-w-[68%] ${
-                    gifPayload ? 'p-1.5' : 'px-3 py-2'
-                  } rounded-2xl text-[14.5px] leading-snug shadow-xs ${
-                    mine
-                      ? isContinuation
-                        ? ''
-                        : 'rounded-tr-sm'
-                      : isContinuation
-                      ? 'border border-border/40'
-                      : 'rounded-tl-sm border border-border/40'
-                  } ${m.decryptionError ? 'italic opacity-75' : ''}`}
-                >
-                  {gifPayload ? (
-                    <GifMessageBubble
-                      gif={gifPayload}
-                      onPreview={(url, title) => setLightbox({ url, fileName: title })}
-                    />
-                  ) : (
-                    m.text && <div className="whitespace-pre-wrap break-words">{m.text}</div>
-                  )}
-
-                  {m.attachment && (
-                    <div className={m.text ? 'mt-2' : ''}>
-                      <AttachmentCard
-                        attachment={m.attachment}
-                        conversationId={m.conversationId}
-                        messageId={m.id}
-                        isOwnMessage={mine}
-                        senderName={mine ? currentUser.displayName : peer.displayName}
-                        aesKey={m.decryptionAesKey || conversationAesKey}
-                        keyTag={
-                          m.decryptionKeyTag ||
-                          `${currentUser.publicKeyJwk?.x || 'me'}:${peer.publicKeyJwk?.x || 'peer'}`
-                        }
-                        onCancelUpload={handleCancelUpload}
-                        onPreviewImage={(url, fileName) => setLightbox({ url, fileName })}
-                      />
-                    </div>
-                  )}
-
+                <div className={`flex items-end gap-1.5 max-w-[90%] sm:max-w-[74%] ${mine ? 'flex-row-reverse' : 'flex-row'}`}>
                   <div
-                    className={`text-[10.5px] ${
-                      gifPayload ? 'px-1.5 pt-1 pb-0.5' : 'mt-1'
-                    } opacity-75 flex items-center gap-1 tabular-nums ${
-                      mine ? 'justify-end' : ''
-                    }`}
+                    style={{
+                      background: mine ? 'var(--bubble-out)' : 'var(--bubble-in)',
+                      color: mine ? 'var(--bubble-out-foreground)' : 'var(--bubble-in-foreground)',
+                    }}
+                    className={`min-w-0 ${
+                      gifPayload ? 'p-1.5' : 'px-3 py-2'
+                    } rounded-2xl text-[14.5px] leading-snug shadow-xs ${
+                      mine
+                        ? isContinuation
+                          ? ''
+                          : 'rounded-tr-sm'
+                        : isContinuation
+                        ? 'border border-border/40'
+                        : 'rounded-tl-sm border border-border/40'
+                    } ${m.decryptionError ? 'italic opacity-75' : ''}`}
                   >
-                    <span>
-                      {new Date(m.createdAtMs).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                    {mine && <CheckCheck className="w-3.5 h-3.5 read-tick" />}
+                    {m.replyTo && (
+                      <div className="mb-1.5 rounded-xl bg-black/8 dark:bg-white/10 border-l-[3px] border-primary px-2.5 py-1.5 text-xs">
+                        <div className="font-semibold text-primary truncate text-[11px]">
+                          {m.replyTo.senderName}
+                        </div>
+                        <div className="truncate opacity-80">
+                          <RichEmojiText text={m.replyTo.snippet} linkify={false} />
+                        </div>
+                      </div>
+                    )}
+
+                    {gifPayload ? (
+                      <GifMessageBubble
+                        gif={gifPayload}
+                        onPreview={(url, title) => setLightbox({ url, fileName: title })}
+                      />
+                    ) : (
+                      m.text && (
+                        <div
+                          className={`whitespace-pre-wrap break-words ${
+                            isJumboEmojiOnly(m.text) ? 'py-0.5' : ''
+                          }`}
+                        >
+                          <RichEmojiText text={m.text} allowJumbo />
+                        </div>
+                      )
+                    )}
+
+                    {m.attachment && (
+                      <div className={m.text ? 'mt-2' : ''}>
+                        <AttachmentCard
+                          attachment={m.attachment}
+                          conversationId={m.conversationId}
+                          messageId={m.id}
+                          isOwnMessage={mine}
+                          senderName={mine ? currentUser.displayName : peer.displayName}
+                          aesKey={m.decryptionAesKey || conversationAesKey}
+                          keyTag={
+                            m.decryptionKeyTag ||
+                            `${currentUser.publicKeyJwk?.x || 'me'}:${peer.publicKeyJwk?.x || 'peer'}`
+                          }
+                          onCancelUpload={handleCancelUpload}
+                          onPreviewImage={(url, fileName) => setLightbox({ url, fileName })}
+                        />
+                      </div>
+                    )}
+
+                    <div
+                      className={`text-[10.5px] ${
+                        gifPayload ? 'px-1.5 pt-1 pb-0.5' : 'mt-1'
+                      } opacity-75 flex items-center gap-1 tabular-nums ${
+                        mine ? 'justify-end' : ''
+                      }`}
+                    >
+                      <span>
+                        {new Date(m.createdAtMs).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                      {mine && <CheckCheck className="w-3.5 h-3.5 read-tick" />}
+                    </div>
                   </div>
+
+                  {!m.id.startsWith('pending_') && (
+                    <button
+                      type="button"
+                      onClick={() => setActionMessageId(actionOpen ? null : m.id)}
+                      className={`w-7 h-7 rounded-full bg-card/90 border border-border/70 shadow-xs grid place-items-center text-muted-foreground hover:text-foreground shrink-0 cursor-pointer transition-opacity ${
+                        actionOpen ? 'opacity-100' : 'opacity-0 group-hover/msg:opacity-100 focus:opacity-100'
+                      }`}
+                      title="React, reply, or delete"
+                      aria-label="Message actions"
+                    >
+                      <SmilePlus className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
+
+                {actionOpen && (
+                  <div
+                    className={`mt-1 z-20 flex flex-wrap items-center gap-1 rounded-2xl bg-popover border border-border px-2 py-1.5 shadow-xl sheet-enter`}
+                  >
+                    {QUICK_REACTIONS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => void handleToggleReaction(m, em)}
+                        className="w-7 h-7 rounded-full hover:bg-secondary grid place-items-center active:scale-90 transition-transform cursor-pointer"
+                      >
+                        <IosEmojiImg emoji={em} className="w-4 h-4" />
+                      </button>
+                    ))}
+                    <span className="h-4 w-px bg-border mx-0.5" />
+                    <button
+                      type="button"
+                      onClick={() => handleStartReply(m)}
+                      className="h-7 px-2 rounded-lg hover:bg-secondary text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <Reply className="w-3.5 h-3.5 text-primary" />
+                      <span>Reply</span>
+                    </button>
+                    {m.text && !gifPayload && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(m.text);
+                          setActionMessageId(null);
+                          toast.success('Copied message');
+                        }}
+                        className="h-7 px-2 rounded-lg hover:bg-secondary text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy</span>
+                      </button>
+                    )}
+                    {mine && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteMessage(m)}
+                        className="h-7 px-2 rounded-lg hover:bg-destructive/10 text-destructive text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {Object.keys(reactionCounts).length > 0 && (
+                  <div className={`flex flex-wrap gap-1 mt-1 ${mine ? 'justify-end' : 'justify-start'}`}>
+                    {Object.entries(reactionCounts).map(([emoji, info]) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        onClick={() => void handleToggleReaction(m, emoji)}
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] border shadow-xs cursor-pointer transition-transform active:scale-90 ${
+                          info.mine
+                            ? 'bg-primary/15 border-primary/40 text-foreground font-semibold'
+                            : 'bg-card border-border text-muted-foreground'
+                        }`}
+                      >
+                        <IosEmojiImg emoji={emoji} className="w-3.5 h-3.5" />
+                        {info.count > 1 && <span className="tabular-nums">{info.count}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </React.Fragment>
           );
         })}
 
-        {isPeerTyping && (
+        {effectiveActivity === 'recording' ? (
+          <div
+            className="msg-enter flex items-center gap-2.5 px-3.5 py-2.5 w-fit rounded-2xl rounded-tl-sm border border-primary/30 shadow-xs mt-2"
+            style={{ background: 'var(--bubble-in)' }}
+          >
+            <span className="w-6 h-6 rounded-full bg-destructive/15 text-destructive grid place-items-center shrink-0">
+              <Mic className="w-3.5 h-3.5 animate-pulse" />
+            </span>
+            <div className="flex items-center gap-[2.5px] h-4" aria-hidden="true">
+              {[45, 85, 60, 100, 70, 90, 50, 75].map((h, i) => (
+                <span
+                  key={i}
+                  className="w-[3px] rounded-full bg-primary voice-wave-bar"
+                  style={{ height: `${h}%`, animationDelay: `${i * 75}ms` }}
+                />
+              ))}
+            </div>
+            <span className="text-xs font-medium text-primary">Recording voice note…</span>
+          </div>
+        ) : effectiveActivity === 'typing' ? (
           <div
             className="flex items-center gap-1.5 px-3.5 py-2.5 w-fit rounded-2xl rounded-tl-sm border border-border/40 shadow-xs mt-2"
             style={{ background: 'var(--bubble-in)' }}
@@ -646,7 +891,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <span className="typing-dot" />
             <span className="typing-dot" />
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Scroll to Bottom Button */}
@@ -665,7 +910,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       <AnimatePresence>
         {emojiOpen && (
           <ExpressionTray
-            onSelectEmoji={(em) => handleType(`${text}${em}`)}
+            onSelectEmoji={(em) => composerRef.current?.insertEmoji(em)}
             onSelectGif={(gif: GifItem) => {
               setEmojiOpen(false);
               void sendDirectText(encodeGifMessage(gif));
@@ -821,9 +1066,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
           }}
         />
 
+        {replyingTo && (
+          <div className="relative z-20 mx-2 sm:mx-3 mb-1 rounded-2xl bg-card border border-border px-3 py-2 flex items-center justify-between gap-2 shadow-sm sheet-enter">
+            <div className="min-w-0 flex-1 border-l-[3px] border-primary pl-2.5">
+              <div className="text-[11px] font-semibold text-primary truncate">
+                Replying to {replyingTo.senderName}
+              </div>
+              <div className="text-xs text-muted-foreground truncate">
+                <RichEmojiText text={replyingTo.snippet} linkify={false} />
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyingTo(null)}
+              className="w-7 h-7 rounded-full hover:bg-secondary grid place-items-center text-muted-foreground cursor-pointer shrink-0"
+              aria-label="Cancel reply"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {recording ? (
           <div className="flex-1 min-w-0 flex items-center gap-3 px-4 h-11 sm:h-12 rounded-full bg-card border border-destructive/40 shadow-sm">
             <span className="recording-dot shrink-0" />
+            <div className="flex items-center gap-[2.5px] h-4 shrink-0" aria-hidden="true">
+              {[45, 90, 60, 100, 75, 50].map((h, i) => (
+                <span
+                  key={i}
+                  className="w-[3px] rounded-full bg-destructive voice-wave-bar"
+                  style={{ height: `${h}%`, animationDelay: `${i * 75}ms` }}
+                />
+              ))}
+            </div>
             <span className="text-sm font-medium flex-1 truncate">
               Recording encrypted voice note…
             </span>
@@ -839,7 +1114,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             </Button>
           </div>
         ) : (
-          <div className="flex-1 min-w-0 flex items-center gap-0.5 sm:gap-1 rounded-full bg-card border border-border/80 px-1.5 sm:px-2 h-11 sm:h-12 shadow-xs">
+          <div className="flex-1 min-w-0 flex items-center gap-0.5 sm:gap-1 rounded-full bg-card border border-border/80 px-1.5 sm:px-2 min-h-[44px] sm:min-h-[48px] shadow-xs">
             <button
               type="button"
               disabled={noKey}
@@ -855,13 +1130,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <Smile className="w-5 h-5" />
             </button>
 
-            <input
-              type="text"
+            <RichEmojiComposer
+              ref={composerRef}
               value={text}
-              onChange={(e) => handleType(e.target.value)}
+              onChange={handleType}
+              onSubmit={() => void send()}
+              onPasteFile={(file) => void sendFile(file)}
+              onPasteGifUrl={(gif) => void sendDirectText(encodeGifMessage(gif))}
               placeholder={noKey ? 'Syncing encryption key…' : 'Message'}
               disabled={noKey}
-              className="flex-1 min-w-0 w-full bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none px-1"
             />
 
             <button

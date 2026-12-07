@@ -626,6 +626,7 @@ wss.on('connection', (ws) => {
         broadcastAll('presence:update', { onlineAccounts: getOnlineAccountIds() });
       } else if (msg.event === 'typing:state' && meta.accountId) {
         const targetId = typeof msg.payload?.targetId === 'string' ? msg.payload.targetId : null;
+        const activity = msg.payload?.activity === 'recording' ? 'recording' : 'typing';
         const targetIds = Array.isArray(msg.payload?.targetIds)
           ? (msg.payload.targetIds as unknown[]).filter((id): id is string => typeof id === 'string')
           : null;
@@ -636,6 +637,7 @@ wss.on('connection', (ws) => {
             {
               accountId: meta.accountId,
               targetId,
+              activity,
               groupId: typeof msg.payload?.groupId === 'string' ? msg.payload.groupId : null,
             }
           );
@@ -643,11 +645,13 @@ wss.on('connection', (ws) => {
           sendToUsers([targetId], 'typing:state', {
             accountId: meta.accountId,
             targetId,
+            activity,
           });
         } else if (typeof msg.payload?.peerId === 'string') {
           sendToUsers([msg.payload.peerId], 'typing:state', {
             accountId: meta.accountId,
             targetId: null,
+            activity,
           });
         }
       } else if (msg.event === 'rtc:signal' && meta.accountId) {

@@ -106,6 +106,12 @@ export interface UserPrivateAccount {
   updatedAt?: Timestamp | null;
 }
 
+export interface ReplyQuote {
+  id: string;
+  senderName: string;
+  snippet: string;
+}
+
 export interface ConversationDoc {
   id: string;
   participantA: string;
@@ -114,6 +120,8 @@ export interface ConversationDoc {
   lastMessagePreview: string;
   typingAUntil?: number;
   typingBUntil?: number;
+  recordingAUntil?: number;
+  recordingBUntil?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -135,6 +143,7 @@ export interface EncryptedMessageDoc {
   attachmentIv?: string;
   attachmentStatus?: 'uploading' | 'complete' | 'error';
   attachmentUrl?: string;
+  reactions?: Record<string, string>;
   createdAt?: Timestamp | null;
 }
 
@@ -158,6 +167,8 @@ export interface DecryptedMessage {
   senderId: string;
   recipientId: string;
   text: string;
+  replyTo?: ReplyQuote;
+  reactions?: Record<string, string>;
   encrypted: boolean;
   decryptionError?: boolean;
   decryptionAesKey?: CryptoKey;
@@ -202,6 +213,7 @@ export interface GroupMessageDoc {
   attachmentIv?: string;
   attachmentStatus?: 'uploading' | 'complete' | 'error';
   attachmentUrl?: string;
+  reactions?: Record<string, string>;
   createdAt?: Timestamp | null;
 }
 
@@ -213,6 +225,8 @@ export interface DecryptedGroupMessage {
   senderAvatarUrl?: string;
   senderBadge?: BadgeTier;
   text: string;
+  replyTo?: ReplyQuote;
+  reactions?: Record<string, string>;
   encrypted: boolean;
   decryptionError?: boolean;
   createdAtMs: number;

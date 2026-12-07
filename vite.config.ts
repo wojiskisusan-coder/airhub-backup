@@ -27,6 +27,8 @@ export default defineConfig(({ command }) => {
           'favicon-16x16.png',
           'favicon-32x32.png',
           'apple-touch-icon.png',
+          'app-icon-*.svg',
+          'app-icon-*.png',
           'sw-notifications.js',
           'firebase-messaging-sw.js',
           'assets/aistudio/AirHub_Chime__trim_0_00-0_01__Audio_32e849c0.mp3',
@@ -38,8 +40,8 @@ export default defineConfig(({ command }) => {
           short_name: 'AirHub',
           description:
             'End-to-end encrypted messaging with synchronized keys, file transfers, and resilient calling.',
-          theme_color: '#10b981',
-          background_color: '#111827',
+          theme_color: '#1A73E8',
+          background_color: '#0b141a',
           display: 'standalone',
           orientation: 'portrait-primary',
           start_url: '/',
@@ -80,6 +82,7 @@ export default defineConfig(({ command }) => {
             /^\/version\.json/,
             /^\/favicon\.ico/,
             /^\/favicon-/,
+            /^\/app-icon-/,
           ],
           runtimeCaching: [
             {

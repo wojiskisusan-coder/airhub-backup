@@ -381,6 +381,58 @@
 
   .shimmer-sweep {
     position: relative;
+    overflow: hidden;
+  }
+  .shimmer-sweep::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      110deg,
+      transparent 18%,
+      rgba(255, 255, 255, 0.34) 48%,
+      transparent 78%
+    );
+    animation: shimmerSweep 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    pointer-events: none;
+  }
+  .dark .shimmer-sweep::after {
+    background: linear-gradient(
+      110deg,
+      transparent 18%,
+      rgba(255, 255, 255, 0.16) 48%,
+      transparent 78%
+    );
+  }
+  @keyframes shimmerSweep {
+    0% {
+      transform: translateX(-100%);
+    }
+    100% {
+      transform: translateX(100%);
+    }
+  }
+
+  .voice-wave-bar {
+    transform-origin: center;
+    animation: voiceBarPulse 0.9s ease-in-out infinite alternate;
+  }
+  @keyframes voiceBarPulse {
+    0% {
+      transform: scaleY(0.35);
+      opacity: 0.65;
+    }
+    100% {
+      transform: scaleY(1);
+      opacity: 1;
+    }
+  }
+
+  .airhub-emoji-composer[data-placeholder]:empty::before {
+    content: attr(data-placeholder);
+    color: var(--color-muted-foreground);
+    pointer-events: none;
   }
 
   .badge-shimmer-gold {

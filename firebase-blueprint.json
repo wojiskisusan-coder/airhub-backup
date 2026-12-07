@@ -18,7 +18,7 @@
         "location": { "type": "string", "maxLength": 60 },
         "bio": { "type": "string", "maxLength": 200 },
         "availability": { "type": "string", "enum": ["available", "in-call", "busy", "away"] },
-        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "avatarUrl": { "type": "string", "maxLength": 150000 },
         "accentColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
         "verifiedBadge": { "type": "string", "enum": ["none", "gold", "silver", "blue"] },
         "badgePerks": { "type": "array", "description": "Perks granted alongside verified badge tier" },
@@ -58,6 +58,8 @@
         "lastMessagePreview": { "type": "string", "maxLength": 120 },
         "typingAUntil": { "type": "number", "description": "Epoch ms until participantA typing indicator expires (0 when stopped)" },
         "typingBUntil": { "type": "number", "description": "Epoch ms until participantB typing indicator expires (0 when stopped)" },
+        "recordingAUntil": { "type": "number", "description": "Epoch ms until participantA voice-recording indicator expires (0 when stopped)" },
+        "recordingBUntil": { "type": "number", "description": "Epoch ms until participantB voice-recording indicator expires (0 when stopped)" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -84,6 +86,7 @@
         "attachmentIv": { "type": "string", "maxLength": 64 },
         "attachmentStatus": { "type": "string", "enum": ["uploading", "complete", "error"] },
         "attachmentUrl": { "type": "string", "maxLength": 300 },
+        "reactions": { "type": "object", "description": "Map of participant UID to reaction emoji" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "conversationId", "senderId", "recipientId", "ciphertext", "iv", "e2eeVersion", "createdAt"]
@@ -111,7 +114,7 @@
         "kind": { "type": "string", "enum": ["group", "community"] },
         "description": { "type": "string", "maxLength": 300 },
         "category": { "type": "string", "maxLength": 40 },
-        "photoUrl": { "type": "string", "maxLength": 500 },
+        "photoUrl": { "type": "string", "maxLength": 150000 },
         "accentColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "adminIds": { "type": "array", "description": "UIDs with admin rights in the group/community" },
@@ -133,7 +136,7 @@
         "groupId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderName": { "type": "string", "minLength": 1, "maxLength": 60 },
-        "senderAvatarUrl": { "type": "string", "maxLength": 500 },
+        "senderAvatarUrl": { "type": "string", "maxLength": 150000 },
         "senderBadge": { "type": "string", "enum": ["none", "gold", "silver", "blue"] },
         "ciphertext": { "type": "string", "maxLength": 20000 },
         "iv": { "type": "string", "maxLength": 64 },
@@ -144,6 +147,7 @@
         "attachmentIv": { "type": "string", "maxLength": 64 },
         "attachmentStatus": { "type": "string", "enum": ["uploading", "complete", "error"] },
         "attachmentUrl": { "type": "string", "maxLength": 300 },
+        "reactions": { "type": "object", "description": "Map of member UID to reaction emoji" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "groupId", "senderId", "senderName", "ciphertext", "iv", "createdAt"]
@@ -223,7 +227,7 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
-        "authorAvatarUrl": { "type": "string", "maxLength": 500 },
+        "authorAvatarUrl": { "type": "string", "maxLength": 150000 },
         "authorBadge": { "type": "string", "enum": ["none", "gold", "silver", "blue"] },
         "text": { "type": "string", "minLength": 1, "maxLength": 280 },
         "bgColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$", "maxLength": 7 },

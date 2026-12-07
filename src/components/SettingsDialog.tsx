@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  BatteryCharging,
   Bell,
   BellRing,
   Briefcase,
@@ -42,6 +43,12 @@ import {
   AirHubThemeId,
   toFirestoreThemeId,
 } from '../lib/chatThemes';
+import {
+  APP_ICON_PRESETS,
+  AppIconId,
+  applyAppIconAndManifest,
+  getSavedAppIconId,
+} from '../lib/appIconManager';
 import {
   exportRecoveryKeyString,
   generateAndStoreIdentityKeyPair,
@@ -105,6 +112,7 @@ interface SettingsDialogProps {
   onThemeChange: (theme: AirHubThemeId) => void;
   onToggleColorMode?: () => void;
   onOpenMediaPermissions: () => void;
+  onOpenBackgroundPermissions?: () => void;
   onNotificationPrefsChanged?: (prefs: NotificationPrefs) => void;
   onKeysUpdated: (privateKey: CryptoKey) => void;
   onSignOut: () => void;
@@ -122,6 +130,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onThemeChange,
   onToggleColorMode,
   onOpenMediaPermissions,
+  onOpenBackgroundPermissions,
   onNotificationPrefsChanged,
   onKeysUpdated,
   onSignOut,
@@ -148,6 +157,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [availability, setAvailability] = useState<AvailabilityStatus>(me.availability);
   const [avatarUrl, setAvatarUrl] = useState(me.avatarUrl || '');
   const [theme, setTheme] = useState<AirHubThemeId>(activeTheme);
+  const [appIconId, setAppIconId] = useState<AppIconId>(() => getSavedAppIconId());
   const [relayOnlyMode, setRelayOnlyMode] = useState(privateSettings.relayOnlyMode);
   const [autoReconnect, setAutoReconnect] = useState(privateSettings.autoReconnect);
 
@@ -725,6 +735,56 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </button>
               ))}
             </div>
+
+            <div className="pt-2 border-t border-border/70 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Sparkles className="w-3.5 h-3.5 text-primary" />
+                  <span>PWA App Icon &amp; Gradient</span>
+                </div>
+                <span className="text-[10px] text-muted-foreground">
+                  Changes tab favicon &amp; PWA icon
+                </span>
+              </div>
+              <div className="grid grid-cols-4 sm:grid-cols-7 gap-2">
+                {APP_ICON_PRESETS.map((preset) => {
+                  const selected = appIconId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        setAppIconId(preset.id);
+                        applyAppIconAndManifest(preset.id);
+                        toast.success(`App icon set to ${preset.label}`);
+                      }}
+                      title={`${preset.label} · ${preset.tagline}`}
+                      className={`group flex flex-col items-center gap-1 p-1.5 rounded-2xl border transition cursor-pointer ${
+                        selected
+                          ? 'border-primary bg-primary/10 ring-2 ring-primary/25'
+                          : 'border-border/70 bg-background/60 hover:border-primary/40'
+                      }`}
+                    >
+                      <div className="relative w-11 h-11 rounded-xl overflow-hidden shadow-sm group-hover:scale-105 transition-transform">
+                        <img
+                          src={preset.svgPath}
+                          alt={preset.label}
+                          className="w-full h-full object-cover"
+                        />
+                        {selected && (
+                          <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-primary text-primary-foreground grid place-items-center shadow">
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-semibold truncate w-full text-center">
+                        {preset.label.split(' ')[0]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </section>
 
           {/* Your AirHub ID */}
@@ -847,6 +907,25 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </button>
                 </div>
               )
+            )}
+
+            {onOpenBackgroundPermissions && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="w-full h-9 text-xs justify-between"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenBackgroundPermissions();
+                }}
+              >
+                <span className="flex items-center gap-1.5">
+                  <BatteryCharging className="w-3.5 h-3.5 text-primary" />
+                  <span>Background Run &amp; Battery Settings</span>
+                </span>
+                <span className="text-[10px] font-semibold text-primary">Configure</span>
+              </Button>
             )}
 
             <div className="space-y-1.5">

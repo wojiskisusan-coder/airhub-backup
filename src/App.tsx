@@ -77,10 +77,16 @@ import {
   toFirestoreThemeId,
 } from './lib/chatThemes';
 import {
+  applyAppIconAndManifest,
+  getAppIconPreset,
+  getSavedAppIconId,
+} from './lib/appIconManager';
+import {
   acceptCallSessionDoc,
   CALL_RING_TIMEOUT_MS,
   clearDecryptedAttachmentCache,
   declineCallById,
+  decodeEncryptedEnvelope,
   expireStaleRingingCall,
   fetchServerPrivateSettings,
   grantUserVerifiedBadge,
@@ -189,6 +195,11 @@ const CallOverlay = lazy(() =>
 const MediaPermissionModal = lazy(() =>
   import('./components/MediaPermissionModal').then((m) => ({ default: m.MediaPermissionModal }))
 );
+const BackgroundPermissionModal = lazy(() =>
+  import('./components/BackgroundPermissionModal').then((m) => ({
+    default: m.BackgroundPermissionModal,
+  }))
+);
 
 interface LiveTransferOverride {
   messageId: string;
@@ -248,9 +259,14 @@ export default function App() {
   const [statuses, setStatuses] = useState<StatusUpdateDoc[]>([]);
 
   const [onlineAccounts, setOnlineAccounts] = useState<string[]>([]);
-  const [typingByAccount, setTypingByAccount] = useState<Record<string, string | null>>({});
+  const [typingByAccount, setTypingByAccount] = useState<
+    Record<string, { targetId: string | null; activity: 'typing' | 'recording' } | null>
+  >({});
   const [groupTypingByGroup, setGroupTypingByGroup] = useState<
-    Record<string, Record<string, { name: string; until: number }>>
+    Record<
+      string,
+      Record<string, { name: string; until: number; activity: 'typing' | 'recording' }>
+    >
   >({});
   const [roomLastReadMap, setRoomLastReadMap] = useState<Record<string, number>>({});
   const [notificationPrefs, setNotificationPrefs] = useState<NotificationPrefs>(
@@ -270,6 +286,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<PrimarySection>('chats');
   const [showInfoDrawer, setShowInfoDrawer] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [backgroundPermOpen, setBackgroundPermOpen] = useState<boolean>(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState<boolean>(false);
   const [groupCreateOpen, setGroupCreateOpen] = useState<boolean>(false);
   const [adminOpen, setAdminOpen] = useState<boolean>(false);
@@ -330,7 +347,8 @@ export default function App() {
         localStorage.setItem('airhub_color_mode', next);
         const meta = document.querySelector('meta[name="theme-color"]');
         if (meta) {
-          meta.setAttribute('content', next === 'dark' ? '#0B141A' : '#1DAB61');
+          const preset = getAppIconPreset(getSavedAppIconId());
+          meta.setAttribute('content', next === 'dark' ? '#0B141A' : preset.themeColor);
         }
       } catch {
         // ignore
@@ -338,6 +356,10 @@ export default function App() {
       return next;
     });
   };
+
+  useEffect(() => {
+    applyAppIconAndManifest(getSavedAppIconId());
+  }, []);
 
   // 1. Auth State Listener
   useEffect(() => {
@@ -892,7 +914,14 @@ export default function App() {
         const p = payload as { onlineAccounts: string[] };
         setOnlineAccounts(p.onlineAccounts || []);
       } else if (event === 'typing:state') {
-        const p = payload as { accountId: string; targetId: string | null; groupId?: string };
+        const p = payload as {
+          accountId: string;
+          targetId: string | null;
+          groupId?: string;
+          activity?: 'typing' | 'recording';
+        };
+        const activity: 'typing' | 'recording' =
+          p.activity === 'recording' ? 'recording' : 'typing';
         if (p.groupId) {
           setGroupTypingByGroup((prev) => {
             const nextGroup = { ...(prev[p.groupId!] || {}) };
@@ -900,7 +929,8 @@ export default function App() {
               const senderProf = profiles.find((u) => u.uid === p.accountId);
               nextGroup[p.accountId] = {
                 name: senderProf?.displayName?.split(' ')[0] || 'Someone',
-                until: Date.now() + 3800,
+                until: Date.now() + 4200,
+                activity,
               };
             } else {
               delete nextGroup[p.accountId];
@@ -915,7 +945,10 @@ export default function App() {
           window.clearTimeout(existingTimer);
           typingTimersRef.current.delete(p.accountId);
         }
-        setTypingByAccount((prev) => ({ ...prev, [p.accountId]: p.targetId }));
+        setTypingByAccount((prev) => ({
+          ...prev,
+          [p.accountId]: p.targetId ? { targetId: p.targetId, activity } : null,
+        }));
         if (p.targetId) {
           const timeoutId = window.setTimeout(() => {
             typingTimersRef.current.delete(p.accountId);
@@ -1342,12 +1375,18 @@ export default function App() {
             }
           : undefined;
 
+        const decoded = !decryptionError
+          ? decodeEncryptedEnvelope(plainText)
+          : { text: plainText, replyTo: undefined };
+
         out.push({
           id: raw.id,
           conversationId: raw.conversationId,
           senderId: raw.senderId,
           recipientId: raw.recipientId,
-          text: plainText,
+          text: decoded.text,
+          replyTo: decoded.replyTo,
+          reactions: raw.reactions,
           encrypted: true,
           decryptionError,
           decryptionAesKey: winningAesKey,
@@ -1489,6 +1528,10 @@ export default function App() {
               }
             : undefined;
 
+          const decoded = !decryptionError
+            ? decodeEncryptedEnvelope(plainText)
+            : { text: plainText, replyTo: undefined };
+
           out.push({
             id: raw.id,
             groupId: raw.groupId,
@@ -1496,7 +1539,9 @@ export default function App() {
             senderName: raw.senderName,
             senderAvatarUrl: raw.senderAvatarUrl,
             senderBadge: raw.senderBadge,
-            text: plainText,
+            text: decoded.text,
+            replyTo: decoded.replyTo,
+            reactions: raw.reactions,
             encrypted: true,
             decryptionError,
             createdAtMs,
@@ -1703,7 +1748,7 @@ export default function App() {
     return null;
   }, [activeCall, currentUser, mergedProfiles]);
 
-  // Schedule crisp expiry for Firestore-synced typing indicators
+  // Schedule crisp expiry for Firestore-synced typing & voice recording indicators
   useEffect(() => {
     if (!firebaseUser) return;
     const uid = firebaseUser.uid;
@@ -1711,11 +1756,16 @@ export default function App() {
     let earliestFutureExpiry: number | null = null;
 
     for (const conv of conversations) {
-      const peerTypingUntil =
-        conv.participantA === uid ? conv.typingBUntil : conv.typingAUntil;
-      if (typeof peerTypingUntil === 'number' && peerTypingUntil > now) {
-        if (earliestFutureExpiry === null || peerTypingUntil < earliestFutureExpiry) {
-          earliestFutureExpiry = peerTypingUntil;
+      const isA = conv.participantA === uid;
+      const candidates = [
+        isA ? conv.typingBUntil : conv.typingAUntil,
+        isA ? conv.recordingBUntil : conv.recordingAUntil,
+      ];
+      for (const until of candidates) {
+        if (typeof until === 'number' && until > now) {
+          if (earliestFutureExpiry === null || until < earliestFutureExpiry) {
+            earliestFutureExpiry = until;
+          }
         }
       }
     }
@@ -1728,20 +1778,51 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [conversations, firebaseUser?.uid, typingClockMs]);
 
-  const effectiveTypingByAccount = useMemo(() => {
-    const merged: Record<string, string | null> = { ...typingByAccount };
-    if (!currentUser) return merged;
-    const now = Math.max(Date.now(), typingClockMs);
+  const { effectiveTypingByAccount, effectiveActivityByAccount } = useMemo((): {
+    effectiveTypingByAccount: Record<string, string | null>;
+    effectiveActivityByAccount: Record<string, 'idle' | 'typing' | 'recording'>;
+  } => {
+    const typingMerged: Record<string, string | null> = {};
+    const activityMerged: Record<string, 'idle' | 'typing' | 'recording'> = {};
+    if (!currentUser) {
+      return {
+        effectiveTypingByAccount: typingMerged,
+        effectiveActivityByAccount: activityMerged,
+      };
+    }
 
-    for (const conv of conversations) {
-      const isA = conv.participantA === currentUser.uid;
-      const peerUid = isA ? conv.participantB : conv.participantA;
-      const peerTypingUntil = isA ? conv.typingBUntil : conv.typingAUntil;
-      if (typeof peerTypingUntil === 'number' && peerTypingUntil > now) {
-        merged[peerUid] = currentUser.uid;
+    for (const [uid, entry] of Object.entries(typingByAccount)) {
+      if (entry && entry.targetId) {
+        typingMerged[uid] = entry.targetId;
+        if (entry.targetId === currentUser.uid) {
+          activityMerged[uid] = entry.activity;
+        }
+      } else {
+        typingMerged[uid] = null;
       }
     }
-    return merged;
+
+    const now = Math.max(Date.now(), typingClockMs);
+    for (const conv of conversations) {
+      const isA: boolean = conv.participantA === currentUser.uid;
+      const peerUid: string = isA ? conv.participantB : conv.participantA;
+      const peerTypingUntil = isA ? conv.typingBUntil : conv.typingAUntil;
+      const peerRecordingUntil = isA ? conv.recordingBUntil : conv.recordingAUntil;
+      if (typeof peerRecordingUntil === 'number' && peerRecordingUntil > now) {
+        typingMerged[peerUid] = currentUser.uid;
+        activityMerged[peerUid] = 'recording';
+      } else if (typeof peerTypingUntil === 'number' && peerTypingUntil > now) {
+        typingMerged[peerUid] = currentUser.uid;
+        if (activityMerged[peerUid] !== 'recording') {
+          activityMerged[peerUid] = 'typing';
+        }
+      }
+    }
+
+    return {
+      effectiveTypingByAccount: typingMerged,
+      effectiveActivityByAccount: activityMerged,
+    };
   }, [typingByAccount, conversations, currentUser, typingClockMs]);
 
   const activeConversationMessages = useMemo(() => {
@@ -1755,14 +1836,19 @@ export default function App() {
     return decryptedGroupMessages.filter((m) => m.groupId === activeGroup.id);
   }, [decryptedGroupMessages, activeGroup]);
 
-  const activeGroupTypingNames = useMemo(() => {
+  const activeGroupTypingActivities = useMemo(() => {
     if (!activeGroup) return [];
     const map = groupTypingByGroup[activeGroup.id] || {};
     const now = Date.now();
     return Object.values(map)
       .filter((entry) => entry.until > now)
-      .map((entry) => entry.name);
+      .map((entry) => ({ name: entry.name, activity: entry.activity }));
   }, [groupTypingByGroup, activeGroup]);
+
+  const activeGroupTypingNames = useMemo(
+    () => activeGroupTypingActivities.map((e) => e.name),
+    [activeGroupTypingActivities]
+  );
 
   const markRoomAsRead = (roomKey: string) => {
     if (!currentUser) return;
@@ -2611,6 +2697,18 @@ export default function App() {
         void syncPushSubscription({ user: auth.currentUser, forceRefresh: true });
       }
       toast.success('Voice, video, and wake alerts are ready for calls');
+      try {
+        const bgKey = `airhub_bg_perm_done_${currentUser.uid}`;
+        if (
+          localStorage.getItem(bgKey) !== '1' &&
+          getNotificationPermissionState() !== 'granted'
+        ) {
+          localStorage.setItem(bgKey, '1');
+          setBackgroundPermOpen(true);
+        }
+      } catch {
+        // ignore
+      }
     } else if (pending.purpose === 'start-call' && currentUser && privateSettings) {
       const targetUid = pending.peerUid || activePeer?.uid;
       if (targetUid) {
@@ -3178,6 +3276,7 @@ export default function App() {
                   groups={joinedGroups}
                   onlineAccounts={onlineAccounts}
                   typingByAccount={effectiveTypingByAccount}
+                  activityByAccount={effectiveActivityByAccount}
                   unreadByPeer={unreadByPeer}
                   unreadByGroup={unreadByGroup}
                   blockedUids={blockedUids}
@@ -3293,6 +3392,7 @@ export default function App() {
                 chatTheme={activeChatTheme}
                 isPeerOnline={onlineAccounts.includes(activePeer.uid)}
                 isPeerTyping={effectiveTypingByAccount[activePeer.uid] === currentUser.uid}
+                peerActivity={effectiveActivityByAccount[activePeer.uid] || 'idle'}
                 showInfoDrawer={showInfoDrawer}
                 contacts={contacts}
                 onToggleInfoDrawer={() => setShowInfoDrawer((v) => !v)}
@@ -3332,6 +3432,7 @@ export default function App() {
                 chatTheme={activeChatTheme}
                 allUsers={mergedProfiles}
                 typingNames={activeGroupTypingNames}
+                typingActivities={activeGroupTypingActivities}
                 showInfoDrawer={showInfoDrawer}
                 onToggleInfoDrawer={() => setShowInfoDrawer((v) => !v)}
                 onBack={() => setSelectedGroupId('')}
@@ -3482,6 +3583,7 @@ export default function App() {
             onOpenMediaPermissions={() =>
               setMediaPrompt({ mode: 'video', purpose: 'test-devices' })
             }
+            onOpenBackgroundPermissions={() => setBackgroundPermOpen(true)}
             onNotificationPrefsChanged={(prefs) => setNotificationPrefs(prefs)}
             onKeysUpdated={(pk) => {
               setMyPrivateKey(pk);
@@ -3496,6 +3598,17 @@ export default function App() {
               setSettingsOpen(false);
               void handleSignOut();
             }}
+          />
+        </Suspense>
+      )}
+
+      {/* Background Run & Battery Unrestricted Prompt */}
+      {backgroundPermOpen && (
+        <Suspense fallback={null}>
+          <BackgroundPermissionModal
+            open={backgroundPermOpen}
+            onOpenChange={setBackgroundPermOpen}
+            firebaseUser={firebaseUser}
           />
         </Suspense>
       )}

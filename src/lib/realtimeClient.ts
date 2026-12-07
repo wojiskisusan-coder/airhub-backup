@@ -3,6 +3,7 @@ import {
   arrayUnion,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
@@ -28,6 +29,7 @@ import {
   GroupDoc,
   GroupKind,
   PublicKeyJwk,
+  ReplyQuote,
   SUPER_ADMIN_EMAIL,
   StatusUpdateDoc,
   SyncedPrivateKeyJwk,
@@ -325,36 +327,52 @@ function sanitizeSkills(skills?: string[]): string[] {
   return out;
 }
 
+function isLikelyImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith('image/')) return true;
+  return /\.(png|jpe?g|webp|gif|avif|bmp|heic|heif)$/i.test(file.name || '');
+}
+
 async function compressImageToCompactDataUrl(
   file: File,
-  maxLength = BLUEPRINT_LIMITS.AVATAR_URL_MAX
+  maxLength = Math.min(BLUEPRINT_LIMITS.AVATAR_URL_MAX, 120000)
 ): Promise<string> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Invalid image file'));
+      el.onerror = () => reject(new Error('Unable to decode selected image file'));
       el.src = objectUrl;
     });
 
-    const sizes = [40, 32, 28, 24, 20, 16];
+    const natW = img.naturalWidth || img.width || 512;
+    const natH = img.naturalHeight || img.height || 512;
+    const sizes = [512, 384, 256, 192, 128, 96];
     const mimes = ['image/webp', 'image/jpeg'];
-    const qualities = [0.7, 0.5, 0.35, 0.25];
+    const qualities = [0.86, 0.78, 0.68, 0.56, 0.42];
 
     for (const dim of sizes) {
+      const targetDim = Math.min(dim, Math.max(natW, natH, 96));
       const canvas = document.createElement('canvas');
-      canvas.width = dim;
-      canvas.height = dim;
+      canvas.width = targetDim;
+      canvas.height = targetDim;
       const ctx = canvas.getContext('2d');
       if (!ctx) continue;
 
-      const minSide = Math.min(img.width, img.height);
-      const sx = Math.max(0, (img.width - minSide) / 2);
-      const sy = Math.max(0, (img.height - minSide) / 2);
-      ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, dim, dim);
+      const minSide = Math.min(natW, natH);
+      const sx = Math.max(0, (natW - minSide) / 2);
+      const sy = Math.max(0, (natH - minSide) / 2);
 
       for (const mime of mimes) {
+        ctx.clearRect(0, 0, targetDim, targetDim);
+        if (mime === 'image/jpeg') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, targetDim, targetDim);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, targetDim, targetDim);
+
         for (const q of qualities) {
           const dataUrl = canvas.toDataURL(mime, q);
           if (dataUrl.startsWith(`data:${mime}`) && dataUrl.length <= maxLength) {
@@ -363,44 +381,50 @@ async function compressImageToCompactDataUrl(
         }
       }
     }
-    throw new Error('Image is too complex for serverless avatar storage. Connect VITE_RELAY_URL for HD avatars.');
+    throw new Error('Unable to optimize image for storage. Please choose a JPEG, PNG, or WebP photo.');
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
 }
 
 export async function uploadCustomAvatar(file: File): Promise<string> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Please select an image file');
+  if (!isLikelyImageFile(file)) {
+    throw new Error('Please select a valid image file (PNG, JPG, WebP, or GIF)');
   }
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error('Image must be under 5 MB');
+  if (file.size > 12 * 1024 * 1024) {
+    throw new Error('Image must be under 12 MB');
   }
 
-  try {
-    const buffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-    const res = await fetch(getRelayHttpUrl('/api/avatars'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        dataBase64: bytesToBase64(bytes),
-        mimeType: file.type || 'image/png',
-        fileName: file.name,
-      }),
-    });
-    const ct = res.headers.get('content-type') || '';
-    if (res.ok && ct.includes('application/json')) {
-      const data = (await res.json()) as { avatarUrl?: string };
-      if (data.avatarUrl) {
-        return data.avatarUrl;
+  // Only attempt relay disk upload when an explicit persistent relay is configured;
+  // otherwise store an optimized HD WebP/JPEG data URL synced natively in Firestore across all servers/devices.
+  if (hasExternalRelay()) {
+    try {
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      if (bytes.byteLength <= 4.5 * 1024 * 1024) {
+        const res = await fetch(getRelayHttpUrl('/api/avatars'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dataBase64: bytesToBase64(bytes),
+            mimeType: file.type || 'image/png',
+            fileName: file.name || 'avatar.png',
+          }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.includes('application/json')) {
+          const data = (await res.json()) as { avatarUrl?: string };
+          if (data.avatarUrl) {
+            return data.avatarUrl;
+          }
+        }
       }
+    } catch {
+      // Fall back seamlessly to optimized Firestore HD data URL
     }
-  } catch {
-    // Static serverless host (e.g. Vercel without external Relay) falls back below
   }
 
-  return compressImageToCompactDataUrl(file, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+  return compressImageToCompactDataUrl(file);
 }
 
 export async function createUserAccountDocs(params: {
@@ -553,9 +577,13 @@ export async function updateUserProfileDocs(
     updatedAt: serverTimestamp(),
   };
 
-  const nextAvatar = patch.avatarUrl !== undefined ? patch.avatarUrl : profile.avatarUrl;
-  if (nextAvatar && nextAvatar.trim()) {
-    updatePayload.avatarUrl = nextAvatar.trim().slice(0, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+  if (patch.avatarUrl === '') {
+    updatePayload.avatarUrl = deleteField();
+  } else {
+    const nextAvatar = patch.avatarUrl !== undefined ? patch.avatarUrl : profile.avatarUrl;
+    if (nextAvatar && nextAvatar.trim()) {
+      updatePayload.avatarUrl = nextAvatar.trim().slice(0, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+    }
   }
 
   const userPath = `users/${uid}`;
@@ -690,6 +718,52 @@ export async function updateUserChatTheme(
   }
 }
 
+const E2EE_ENVELOPE_PREFIX = '::airhub_v2::';
+
+export function encodeEncryptedEnvelope(text: string, replyTo?: ReplyQuote): string {
+  if (!replyTo) return text;
+  const payload = {
+    v: 2,
+    text,
+    replyTo: {
+      id: replyTo.id.slice(0, 128),
+      senderName: replyTo.senderName.slice(0, 60),
+      snippet: replyTo.snippet.slice(0, 160),
+    },
+  };
+  return `${E2EE_ENVELOPE_PREFIX}${JSON.stringify(payload)}`;
+}
+
+export function decodeEncryptedEnvelope(rawPlain: string): {
+  text: string;
+  replyTo?: ReplyQuote;
+} {
+  if (!rawPlain || !rawPlain.startsWith(E2EE_ENVELOPE_PREFIX)) {
+    return { text: rawPlain };
+  }
+  try {
+    const parsed = JSON.parse(rawPlain.slice(E2EE_ENVELOPE_PREFIX.length)) as {
+      v?: number;
+      text?: unknown;
+      replyTo?: { id?: unknown; senderName?: unknown; snippet?: unknown };
+    };
+    const text = typeof parsed.text === 'string' ? parsed.text : '';
+    const replyTo =
+      parsed.replyTo &&
+      typeof parsed.replyTo.id === 'string' &&
+      typeof parsed.replyTo.senderName === 'string'
+        ? {
+            id: parsed.replyTo.id,
+            senderName: parsed.replyTo.senderName,
+            snippet: typeof parsed.replyTo.snippet === 'string' ? parsed.replyTo.snippet : '',
+          }
+        : undefined;
+    return { text, replyTo };
+  } catch {
+    return { text: rawPlain };
+  }
+}
+
 async function ensureConversationDoc(
   myUid: string,
   peerUid: string,
@@ -702,6 +776,7 @@ async function ensureConversationDoc(
   const convPath = `conversations/${convId}`;
   const cleanPreview = preview.slice(0, BLUEPRINT_LIMITS.LAST_PREVIEW_MAX);
   const myTypingField = participantA === myUid ? 'typingAUntil' : 'typingBUntil';
+  const myRecordingField = participantA === myUid ? 'recordingAUntil' : 'recordingBUntil';
 
   try {
     await runTransaction(db, async (tx) => {
@@ -723,6 +798,7 @@ async function ensureConversationDoc(
         };
         if (clearSenderTyping) {
           updateData[myTypingField] = 0;
+          updateData[myRecordingField] = 0;
         }
         tx.update(convRef, updateData);
       }
@@ -737,31 +813,39 @@ async function ensureConversationDoc(
 export async function sendTypingStateFirestore(
   myUid: string,
   peerUid: string,
-  isTyping: boolean
+  isActive: boolean,
+  activity: 'typing' | 'recording' = 'typing'
 ): Promise<void> {
   const convId = makeConversationId(myUid, peerUid);
   const [participantA, participantB] = [myUid, peerUid].sort();
-  const myTypingField = participantA === myUid ? 'typingAUntil' : 'typingBUntil';
-  const untilMs = isTyping ? Date.now() + 5500 : 0;
+  const fieldName =
+    activity === 'recording'
+      ? participantA === myUid
+        ? 'recordingAUntil'
+        : 'recordingBUntil'
+      : participantA === myUid
+      ? 'typingAUntil'
+      : 'typingBUntil';
+  const untilMs = isActive ? Date.now() + (activity === 'recording' ? 9000 : 5500) : 0;
   const convRef = doc(db, 'conversations', convId);
 
   try {
     const snap = await getDoc(convRef);
     if (!snap.exists()) {
-      if (!isTyping) return;
+      if (!isActive) return;
       await setDoc(convRef, {
         id: convId,
         participantA,
         participantB,
         participants: [participantA, participantB],
         lastMessagePreview: 'Encrypted chat',
-        [myTypingField]: untilMs,
+        [fieldName]: untilMs,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(convRef, {
-        [myTypingField]: untilMs,
+        [fieldName]: untilMs,
         updatedAt: serverTimestamp(),
       });
     }
@@ -777,6 +861,7 @@ export async function sendEncryptedTextMessage(params: {
   peer: UserPublicProfile;
   myPrivateKey: CryptoKey;
   text: string;
+  replyTo?: ReplyQuote;
 }): Promise<void> {
   const trimmed = params.text.trim();
   if (!trimmed) return;
@@ -796,7 +881,10 @@ export async function sendEncryptedTextMessage(params: {
     params.peer.publicKeyJwk,
     `${convId}:${myTag}:${params.peer.publicKeyJwk.x}`
   );
-  const { ciphertext, iv } = await encryptText(aesKey, trimmed);
+  const { ciphertext, iv } = await encryptText(
+    aesKey,
+    encodeEncryptedEnvelope(trimmed, params.replyTo)
+  );
 
   if (ciphertext.length > BLUEPRINT_LIMITS.CIPHERTEXT_MAX) {
     throw new Error('Encrypted payload too large');
@@ -842,6 +930,7 @@ export interface SendEncryptedAttachmentParams {
   peer: UserPublicProfile;
   myPrivateKey: CryptoKey;
   caption?: string;
+  replyTo?: ReplyQuote;
   signal?: AbortSignal;
   onOptimisticStart: (pendingMsg: DecryptedMessage) => void;
   onLocalProgress?: (
@@ -873,6 +962,7 @@ export async function sendEncryptedAttachmentWithProgress({
   peer,
   myPrivateKey,
   caption = '',
+  replyTo,
   signal,
   onOptimisticStart,
   onLocalProgress,
@@ -896,6 +986,7 @@ export async function sendEncryptedAttachmentWithProgress({
     senderId: myUid,
     recipientId: peer.uid,
     text: caption.trim(),
+    replyTo,
     encrypted: true,
     createdAtMs: startedAt,
     attachment: {
@@ -954,9 +1045,12 @@ export async function sendEncryptedAttachmentWithProgress({
       peer.publicKeyJwk,
       `${conversationId}:${myTag}:${peer.publicKeyJwk.x}`
     );
-    const { ciphertext, iv } = await encryptText(aesKey, caption.trim());
+    const { ciphertext, iv } = await encryptText(
+      aesKey,
+      encodeEncryptedEnvelope(caption.trim(), replyTo)
+    );
 
-    await ensureConversationDoc(myUid, peer.uid, 'Encrypted attachment');
+    await ensureConversationDoc(myUid, peer.uid, 'Encrypted attachment', true);
     const msgPath = `conversations/${conversationId}/messages/${messageId}`;
     const msgPayload: Record<string, unknown> = {
       id: messageId,
@@ -1321,9 +1415,13 @@ export async function updateGroupProfileDoc(
     updatedAt: serverTimestamp(),
   };
 
-  const nextPhoto = patch.photoUrl !== undefined ? patch.photoUrl : group.photoUrl;
-  if (nextPhoto && nextPhoto.trim()) {
-    payload.photoUrl = nextPhoto.trim().slice(0, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+  if (patch.photoUrl === '') {
+    payload.photoUrl = deleteField();
+  } else {
+    const nextPhoto = patch.photoUrl !== undefined ? patch.photoUrl : group.photoUrl;
+    if (nextPhoto && nextPhoto.trim()) {
+      payload.photoUrl = nextPhoto.trim().slice(0, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+    }
   }
 
   try {
@@ -1359,13 +1457,17 @@ export async function sendGroupTextMessage(params: {
   group: GroupDoc;
   sender: UserPublicProfile;
   text: string;
+  replyTo?: ReplyQuote;
 }): Promise<void> {
   const trimmed = params.text.trim();
   if (!trimmed) return;
   if (trimmed.length > 8000) throw new Error('Message exceeds maximum allowed length');
 
   const aesKey = await importGroupSymmetricAesKey(params.group.groupKey);
-  const { ciphertext, iv } = await encryptText(aesKey, trimmed);
+  const { ciphertext, iv } = await encryptText(
+    aesKey,
+    encodeEncryptedEnvelope(trimmed, params.replyTo)
+  );
   const msgId = `gmsg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
   const payload: Record<string, unknown> = {
@@ -1413,12 +1515,13 @@ export async function sendGroupAttachmentWithProgress(params: {
   group: GroupDoc;
   sender: UserPublicProfile;
   caption?: string;
+  replyTo?: ReplyQuote;
   signal?: AbortSignal;
   onOptimisticStart: (pendingMsg: DecryptedGroupMessage) => void;
   onLocalProgress?: (messageId: string, progress: number, bytesTransferred: number, speedBps: number) => void;
   onLocalError?: (messageId: string, errorMessage: string) => void;
 }): Promise<void> {
-  const { file, group, sender, caption = '', signal, onOptimisticStart, onLocalProgress, onLocalError } = params;
+  const { file, group, sender, caption = '', replyTo, signal, onOptimisticStart, onLocalProgress, onLocalError } = params;
   if (file.size > BLUEPRINT_LIMITS.ATTACHMENT_MAX_BYTES) {
     throw new Error('Attachment must be 100 MB or smaller');
   }
@@ -1439,6 +1542,7 @@ export async function sendGroupAttachmentWithProgress(params: {
     senderAvatarUrl: sender.avatarUrl,
     senderBadge: sender.verifiedBadge,
     text: caption.trim(),
+    replyTo,
     encrypted: true,
     createdAtMs: startedAt,
     attachment: {
@@ -1496,7 +1600,10 @@ export async function sendGroupAttachmentWithProgress(params: {
 
   try {
     const aesKey = await importGroupSymmetricAesKey(group.groupKey);
-    const { ciphertext, iv } = await encryptText(aesKey, caption.trim());
+    const { ciphertext, iv } = await encryptText(
+      aesKey,
+      encodeEncryptedEnvelope(caption.trim(), replyTo)
+    );
     const msgPayload: Record<string, unknown> = {
       id: messageId,
       groupId: group.id,
@@ -2020,4 +2127,93 @@ export async function deleteStatusUpdateDoc(statusId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+export async function deleteConversationMessage(
+  conversationId: string,
+  messageId: string,
+  updatedLastPreview?: string
+): Promise<void> {
+  const msgPath = `conversations/${conversationId}/messages/${messageId}`;
+  try {
+    const chunksSnap = await getDocs(
+      collection(db, 'conversations', conversationId, 'messages', messageId, 'chunks')
+    );
+    if (!chunksSnap.empty) {
+      await Promise.all(chunksSnap.docs.map((d) => deleteDoc(d.ref)));
+    }
+    await deleteDoc(doc(db, 'conversations', conversationId, 'messages', messageId));
+    if (updatedLastPreview !== undefined) {
+      await updateDoc(doc(db, 'conversations', conversationId), {
+        lastMessagePreview: updatedLastPreview.slice(0, BLUEPRINT_LIMITS.LAST_PREVIEW_MAX) || 'Message deleted',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, msgPath);
+  }
+}
+
+export async function deleteGroupMessage(
+  groupId: string,
+  messageId: string,
+  updatedLastPreview?: string
+): Promise<void> {
+  const msgPath = `groups/${groupId}/messages/${messageId}`;
+  try {
+    const chunksSnap = await getDocs(
+      collection(db, 'groups', groupId, 'messages', messageId, 'chunks')
+    );
+    if (!chunksSnap.empty) {
+      await Promise.all(chunksSnap.docs.map((d) => deleteDoc(d.ref)));
+    }
+    await deleteDoc(doc(db, 'groups', groupId, 'messages', messageId));
+    if (updatedLastPreview !== undefined) {
+      await updateDoc(doc(db, 'groups', groupId), {
+        lastMessagePreview: updatedLastPreview.slice(0, BLUEPRINT_LIMITS.LAST_PREVIEW_MAX) || 'Message deleted',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, msgPath);
+  }
+}
+
+export async function toggleConversationMessageReaction(
+  conversationId: string,
+  messageId: string,
+  uid: string,
+  emoji: string,
+  currentEmoji?: string
+): Promise<void> {
+  const msgPath = `conversations/${conversationId}/messages/${messageId}`;
+  const cleanEmoji = emoji.trim().slice(0, 32);
+  if (!cleanEmoji) return;
+  try {
+    await updateDoc(doc(db, 'conversations', conversationId, 'messages', messageId), {
+      [`reactions.${uid}`]: currentEmoji === cleanEmoji ? deleteField() : cleanEmoji,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, msgPath);
+  }
+}
+
+export async function toggleGroupMessageReaction(
+  groupId: string,
+  messageId: string,
+  uid: string,
+  emoji: string,
+  currentEmoji?: string
+): Promise<void> {
+  const msgPath = `groups/${groupId}/messages/${messageId}`;
+  const cleanEmoji = emoji.trim().slice(0, 32);
+  if (!cleanEmoji) return;
+  try {
+    await updateDoc(doc(db, 'groups', groupId, 'messages', messageId), {
+      [`reactions.${uid}`]: currentEmoji === cleanEmoji ? deleteField() : cleanEmoji,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, msgPath);
+  }
+}
+
 

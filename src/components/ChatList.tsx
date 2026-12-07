@@ -20,6 +20,7 @@ import {
 } from '../types/chat';
 import { makeConversationId } from '../lib/firebase';
 import { formatMessagePreviewText } from '../lib/gifLibrary';
+import { RichEmojiText } from './RichEmojiText';
 import { VerifiedBadge } from './VerifiedBadge';
 import { Avatar, AvatarFallback, AvatarImage } from './ui/avatar';
 
@@ -31,6 +32,7 @@ interface ChatListProps {
   groups: GroupDoc[];
   onlineAccounts: string[];
   typingByAccount: Record<string, string | null>;
+  activityByAccount?: Record<string, 'idle' | 'typing' | 'recording'>;
   unreadByPeer: Record<string, number>;
   unreadByGroup?: Record<string, number>;
   blockedUids: string[];
@@ -68,6 +70,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   groups,
   onlineAccounts,
   typingByAccount,
+  activityByAccount = {},
   unreadByPeer,
   unreadByGroup = {},
   blockedUids,
@@ -141,7 +144,13 @@ export const ChatList: React.FC<ChatListProps> = ({
           peer.createdAt?.toMillis?.() ||
           0;
         const isOnline = onlineAccounts.includes(peer.uid);
-        const isTyping = typingByAccount[peer.uid] === me.uid;
+        const activity =
+          activityByAccount[peer.uid] && activityByAccount[peer.uid] !== 'idle'
+            ? activityByAccount[peer.uid]
+            : typingByAccount[peer.uid] === me.uid
+            ? 'typing'
+            : 'idle';
+        const isTyping = activity !== 'idle';
         const unread = unreadByPeer[peer.uid] || 0;
         const pinned = pinnedIds.includes(peer.uid);
         return {
@@ -151,6 +160,7 @@ export const ChatList: React.FC<ChatListProps> = ({
           activityMs,
           isOnline,
           isTyping,
+          activity,
           unread,
           pinned,
           hasConversation: Boolean(conv || lastMsg),
@@ -185,6 +195,7 @@ export const ChatList: React.FC<ChatListProps> = ({
     me.uid,
     onlineAccounts,
     typingByAccount,
+    activityByAccount,
     unreadByPeer,
     blockedUids,
     pinnedIds,
@@ -349,7 +360,12 @@ export const ChatList: React.FC<ChatListProps> = ({
                         ) : (
                           <Lock className="w-3 h-3 shrink-0" />
                         )}
-                        <span className="truncate">{g.lastMessagePreview || 'Encrypted room'}</span>
+                        <span className="truncate">
+                          <RichEmojiText
+                            text={g.lastMessagePreview || 'Encrypted room'}
+                            linkify={false}
+                          />
+                        </span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
                         <button
@@ -407,7 +423,7 @@ export const ChatList: React.FC<ChatListProps> = ({
               </div>
             ) : (
               directRows.map(
-                ({ peer, isOnline, isTyping, unread, lastMsg, activityMs, pinned }) => {
+                ({ peer, isOnline, isTyping, activity, unread, lastMsg, activityMs, pinned }) => {
                   const selected = activePeerId === peer.uid && !activeGroupId;
                   const sentByMe = lastMsg?.senderId === me.uid;
                   const hasStatus = statusAuthorSet.has(peer.uid);
@@ -416,21 +432,24 @@ export const ChatList: React.FC<ChatListProps> = ({
                   const isPhoto =
                     lastMsg?.attachment?.mimeType?.startsWith('image/') ?? false;
 
-                  const subtitleText = isTyping
-                    ? 'typing…'
-                    : lastMsg
-                    ? lastMsg.attachment
-                      ? isVoice
-                        ? 'Voice message'
-                        : isPhoto
-                        ? 'Photo'
-                        : lastMsg.attachment.fileName
-                      : lastMsg.decryptionError
-                      ? 'Encrypted message'
-                      : formatMessagePreviewText(lastMsg.text)
-                    : peer.company
-                    ? `${peer.role ? `${peer.role} · ` : ''}${peer.company}`
-                    : peer.bio || peer.handle;
+                  const subtitleText =
+                    activity === 'recording'
+                      ? 'recording voice…'
+                      : isTyping
+                      ? 'typing…'
+                      : lastMsg
+                      ? lastMsg.attachment
+                        ? isVoice
+                          ? 'Voice message'
+                          : isPhoto
+                          ? 'Photo'
+                          : lastMsg.attachment.fileName
+                        : lastMsg.decryptionError
+                        ? 'Encrypted message'
+                        : formatMessagePreviewText(lastMsg.text)
+                      : peer.company
+                      ? `${peer.role ? `${peer.role} · ` : ''}${peer.company}`
+                      : peer.bio || peer.handle;
 
                   return (
                     <div
@@ -498,6 +517,9 @@ export const ChatList: React.FC<ChatListProps> = ({
                                 : 'text-muted-foreground'
                             }`}
                           >
+                            {activity === 'recording' && (
+                              <Mic className="w-3.5 h-3.5 text-primary animate-pulse shrink-0" />
+                            )}
                             {!isTyping && sentByMe && (
                               <CheckCheck className="w-3.5 h-3.5 read-tick shrink-0" />
                             )}
@@ -511,7 +533,9 @@ export const ChatList: React.FC<ChatListProps> = ({
                               lastMsg?.attachment &&
                               !isVoice &&
                               !isPhoto && <FileText className="w-3.5 h-3.5 shrink-0" />}
-                            <span className="truncate">{subtitleText}</span>
+                            <span className="truncate">
+                              <RichEmojiText text={subtitleText} linkify={false} />
+                            </span>
                           </div>
 
                           <div className="flex items-center gap-1 shrink-0">
