@@ -1,4 +1,4 @@
-import { playMessageNotificationChime, RingtonePreset } from './ringtoneEngine';
+import { playMessageNotificationChime, RingtonePreset, triggerVibration } from './ringtoneEngine';
 
 export type AlertCycleFrequency = 'off' | 'hourly' | 'daily';
 export type AlertCycleMode = 'both' | 'unread-only' | 'quiet-only';
@@ -10,6 +10,7 @@ export interface NotificationPrefs {
   soundEnabled: boolean;
   vibrationEnabled: boolean;
   ringtonePreset: RingtonePreset;
+  ringtoneDefaultMigrated?: boolean;
   customRingtoneName?: string;
   cycleFrequency: AlertCycleFrequency;
   cycleMode: AlertCycleMode;
@@ -65,7 +66,8 @@ export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   callPushEnabled: true,
   soundEnabled: true,
   vibrationEnabled: true,
-  ringtonePreset: 'classic-bell',
+  ringtonePreset: 'glass-chime',
+  ringtoneDefaultMigrated: true,
   customRingtoneName: undefined,
   cycleFrequency: 'hourly',
   cycleMode: 'both',
@@ -76,10 +78,17 @@ export function loadNotificationPrefs(uid: string): NotificationPrefs {
   try {
     const raw = localStorage.getItem(`${PREFS_KEY_PREFIX}${uid}`);
     if (!raw) return { ...DEFAULT_NOTIFICATION_PREFS };
-    return {
+    const parsed = JSON.parse(raw) as Partial<NotificationPrefs>;
+    const merged: NotificationPrefs = {
       ...DEFAULT_NOTIFICATION_PREFS,
-      ...(JSON.parse(raw) as Partial<NotificationPrefs>),
+      ...parsed,
     };
+    if (!parsed.ringtoneDefaultMigrated && (!parsed.ringtonePreset || parsed.ringtonePreset === 'classic-bell')) {
+      merged.ringtonePreset = 'glass-chime';
+      merged.ringtoneDefaultMigrated = true;
+      localStorage.setItem(`${PREFS_KEY_PREFIX}${uid}`, JSON.stringify(merged));
+    }
+    return merged;
   } catch {
     return { ...DEFAULT_NOTIFICATION_PREFS };
   }
@@ -246,6 +255,141 @@ export async function deliverPushNotification(
     return true;
   } catch {
     return false;
+  }
+}
+
+/* === SCREEN WAKE LOCK & BACKGROUND DEVICE WAKE ENGINE === */
+
+interface WakeLockSentinelLike {
+  released?: boolean;
+  release: () => Promise<void>;
+  addEventListener?: (type: string, fn: () => void) => void;
+}
+
+const activeWakeTags = new Set<string>();
+let activeWakeSentinel: WakeLockSentinelLike | null = null;
+let wakeVisibilityBound = false;
+let titleFlashTimer: number | null = null;
+let originalDocTitle: string | null = null;
+
+async function syncWakeLockState(): Promise<void> {
+  if (typeof navigator === 'undefined') return;
+  const nav = navigator as Navigator & {
+    wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+  };
+  if (!nav.wakeLock?.request) return;
+
+  if (activeWakeTags.size === 0) {
+    if (activeWakeSentinel) {
+      const s = activeWakeSentinel;
+      activeWakeSentinel = null;
+      await s.release().catch(() => {});
+    }
+    return;
+  }
+
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+    return;
+  }
+
+  if (activeWakeSentinel && !activeWakeSentinel.released) return;
+
+  try {
+    const sentinel = await nav.wakeLock.request('screen');
+    activeWakeSentinel = sentinel;
+    sentinel.addEventListener?.('release', () => {
+      if (activeWakeSentinel === sentinel) {
+        activeWakeSentinel = null;
+      }
+    });
+  } catch {
+    // WakeLock denied or unsupported in current context
+  }
+}
+
+export function clearAlertTitleFlash(): void {
+  if (titleFlashTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(titleFlashTimer);
+    titleFlashTimer = null;
+  }
+  if (originalDocTitle && typeof document !== 'undefined') {
+    document.title = originalDocTitle;
+    originalDocTitle = null;
+  }
+}
+
+export function installWakeVisibilityListeners(): void {
+  if (wakeVisibilityBound || typeof document === 'undefined') return;
+  wakeVisibilityBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      clearAlertTitleFlash();
+      void syncWakeLockState();
+    }
+  });
+  window.addEventListener('focus', () => {
+    clearAlertTitleFlash();
+    void syncWakeLockState();
+  });
+}
+
+export function acquireWakeLock(tag: string): void {
+  installWakeVisibilityListeners();
+  activeWakeTags.add(tag);
+  void syncWakeLockState();
+}
+
+export function releaseWakeLock(tag: string): void {
+  activeWakeTags.delete(tag);
+  void syncWakeLockState();
+}
+
+export function wakeDeviceForAlert(params: {
+  title: string;
+  kind: 'call' | 'message';
+  vibrationEnabled?: boolean;
+  durationMs?: number;
+}): void {
+  installWakeVisibilityListeners();
+  const wakeTag = `alert:${params.kind}`;
+  acquireWakeLock(wakeTag);
+  const ttl = params.durationMs ?? (params.kind === 'call' ? 30_000 : 8_000);
+  if (typeof window !== 'undefined') {
+    window.setTimeout(() => releaseWakeLock(wakeTag), ttl);
+  }
+
+  if (params.vibrationEnabled !== false) {
+    triggerVibration(params.kind === 'call' ? [500, 250, 500, 250, 500] : [160, 70, 160]);
+  }
+
+  if (typeof document !== 'undefined' && (document.hidden || !document.hasFocus())) {
+    if (!originalDocTitle) {
+      originalDocTitle = document.title || 'AirHub';
+    }
+    if (titleFlashTimer !== null) {
+      window.clearInterval(titleFlashTimer);
+    }
+    let flip = false;
+    const badgeTitle = params.kind === 'call' ? `📞 ${params.title}` : `🔔 ${params.title}`;
+    document.title = badgeTitle;
+    titleFlashTimer = window.setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        clearAlertTitleFlash();
+        return;
+      }
+      flip = !flip;
+      document.title = flip ? originalDocTitle || 'AirHub' : badgeTitle;
+    }, 1000);
+  }
+
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel('airhub-wake');
+      ch.postMessage({ type: 'AIRHUB_WAKE_ALERT', kind: params.kind, title: params.title, ts: Date.now() });
+      ch.close();
+    } catch {
+      // ignore
+    }
   }
 }
 

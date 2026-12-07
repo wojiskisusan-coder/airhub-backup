@@ -585,6 +585,10 @@ wss.on('connection', (ws) => {
             senderId: meta.accountId,
           });
         }
+      } else if (msg.event === 'presence:ping' || msg.event === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ event: 'pong', payload: { ts: Date.now() } }));
+        }
       }
     } catch {
       // ignore invalid frames
@@ -609,6 +613,7 @@ function getStaticContentType(filePath: string): string {
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.ico') return 'image/x-icon';
   if (ext === '.webp') return 'image/webp';
+  if (ext === '.mp3') return 'audio/mpeg';
   return 'application/octet-stream';
 }
 

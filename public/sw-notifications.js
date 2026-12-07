@@ -1,4 +1,28 @@
-/* AirHub Service Worker Push & Notification Handler (PWA + Web) */
+/* AirHub Service Worker Push, Wake & Notification Handler (PWA + Web) */
+
+const wakeChannel =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('airhub-wake') : null;
+
+function notifyOpenClientsWake(data) {
+  if (wakeChannel) {
+    try {
+      wakeChannel.postMessage({ type: 'AIRHUB_WAKE_ALERT', data, ts: Date.now() });
+    } catch {
+      // ignore
+    }
+  }
+  return self.clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((clientList) => {
+      for (const client of clientList) {
+        try {
+          client.postMessage({ type: 'AIRHUB_WAKE_ALERT', data, ts: Date.now() });
+        } catch {
+          // ignore
+        }
+      }
+    });
+}
 
 self.addEventListener('push', (event) => {
   let payload = {};
@@ -9,21 +33,38 @@ self.addEventListener('push', (event) => {
     payload = { title: 'AirHub', body: text || 'New encrypted update' };
   }
 
+  const isCall = payload.data && payload.data.kind === 'call';
   const title = payload.title || 'AirHub';
   const options = {
     body: payload.body || 'New encrypted message',
     icon: payload.icon || '/pwa-192x192.png',
     badge: payload.badge || '/pwa-192x192.png',
-    tag: payload.tag || 'airhub-message',
+    tag: payload.tag || (isCall ? 'airhub-call' : 'airhub-message'),
     renotify: Boolean(payload.renotify ?? true),
-    requireInteraction: Boolean(payload.requireInteraction ?? false),
-    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [160, 80, 160],
+    requireInteraction: Boolean(payload.requireInteraction ?? isCall),
+    vibrate: Array.isArray(payload.vibrate)
+      ? payload.vibrate
+      : isCall
+      ? [500, 250, 500, 250, 500]
+      : [160, 70, 160],
     silent: Boolean(payload.silent ?? false),
     data: payload.data || { url: '/' },
-    actions: Array.isArray(payload.actions) ? payload.actions : undefined,
+    actions: Array.isArray(payload.actions)
+      ? payload.actions
+      : isCall
+      ? [
+          { action: 'answer', title: 'Answer' },
+          { action: 'decline', title: 'Decline' },
+        ]
+      : undefined,
   };
 
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil(
+    Promise.all([
+      self.registration.showNotification(title, options),
+      notifyOpenClientsWake(options.data),
+    ])
+  );
 });
 
 self.addEventListener('message', (event) => {
@@ -32,10 +73,14 @@ self.addEventListener('message', (event) => {
 
   if (msg.type === 'SHOW_NOTIFICATION' && msg.title) {
     event.waitUntil(
-      self.registration.showNotification(msg.title, msg.options || {
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
-      })
+      self.registration.showNotification(
+        msg.title,
+        msg.options || {
+          icon: '/pwa-192x192.png',
+          badge: '/pwa-192x192.png',
+          vibrate: [160, 70, 160],
+        }
+      )
     );
   } else if (msg.type === 'CLEAR_NOTIFICATIONS_BY_TAG' && msg.tag) {
     event.waitUntil(

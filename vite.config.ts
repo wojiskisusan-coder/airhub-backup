@@ -27,6 +27,8 @@ export default defineConfig(({ command }) => {
           'favicon-32x32.png',
           'apple-touch-icon.png',
           'sw-notifications.js',
+          'assets/aistudio/AirHub_Chime__trim_0_00-0_01__Audio_32e849c0.mp3',
+          'assets/aistudio/Glass_Chime_Notification_Audio_53803a48.mp3',
         ],
         manifest: {
           id: '/',
@@ -66,11 +68,12 @@ export default defineConfig(({ command }) => {
           skipWaiting: true,
           clientsClaim: true,
           importScripts: isBuild ? ['/sw-notifications.js'] : undefined,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mp3}'],
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/ws/,
+            /^\/assets\//,
             /^\/__cookie_check/,
             /^\/version\.json/,
             /^\/favicon\.ico/,

@@ -89,31 +89,39 @@ import {
 import { setPwaCallBusy } from './lib/pwaUpdater';
 import { formatMessagePreviewText } from './lib/gifLibrary';
 import {
+  acquireWakeLock,
   AirHubNotificationData,
+  clearAlertTitleFlash,
   clearNotificationsByTag,
   DEFAULT_NOTIFICATION_PREFS,
   deliverPushNotification,
   dismissPushPromptBanner,
   evaluateAlertCycle,
   evaluateDailyMissedCallReminders,
+  getNotificationPermissionState,
   getUnseenMissedCalls,
+  installWakeVisibilityListeners,
   loadNotificationPrefs,
   loadRoomLastReadMap,
   markMissedCallsSeen,
   MissedCallRecord,
   NotificationPrefs,
   recordUnreadMessageTimestamp,
+  releaseWakeLock,
   requestPushNotificationPermission,
   saveRoomLastReadMap,
   shouldShowPushPromptBanner,
   syncMissedCallsRegistry,
   updatePwaAppBadge,
+  wakeDeviceForAlert,
 } from './lib/notificationEngine';
 import {
+  installAudioUnlockListeners,
   playMessageInChatChime,
   playMessageNotificationChime,
   unlockAudioEngine,
 } from './lib/ringtoneEngine';
+import { checkMediaPermissionStatus } from './lib/callTransport';
 import { AirHubLogo } from './components/AirHubLogo';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatList } from './components/ChatList';
@@ -266,7 +274,7 @@ export default function App() {
 
   const [mediaPrompt, setMediaPrompt] = useState<{
     mode: 'audio' | 'video';
-    purpose: 'start-call' | 'start-group-call' | 'accept-call' | 'test-devices';
+    purpose: 'start-call' | 'start-group-call' | 'accept-call' | 'test-devices' | 'startup-setup';
     callId?: string;
     peerUid?: string;
     group?: GroupDoc;
@@ -294,6 +302,7 @@ export default function App() {
   const seenLiveMsgIdsRef = useRef<Set<string>>(new Set());
   const msgNotifArmedAtRef = useRef<number>(Date.now() + 2500);
   const notifiedCallIdsRef = useRef<Set<string>>(new Set());
+  const startupPermCheckedUidRef = useRef<string | null>(null);
   const [typingClockMs, setTypingClockMs] = useState<number>(() => Date.now());
 
   const isSuperAdmin = isSuperAdminEmail(firebaseUser?.email);
@@ -336,6 +345,7 @@ export default function App() {
         importedKeysRef.current.clear();
         seenLiveMsgIdsRef.current.clear();
         notifiedCallIdsRef.current.clear();
+        startupPermCheckedUidRef.current = null;
         autoGoldSyncedRef.current = false;
         deepLinkHandledRef.current = false;
         typingTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
@@ -1703,24 +1713,101 @@ export default function App() {
     void updatePwaAppBadge(totalUnreadCount + unseenMissedCalls.length);
   }, [totalUnreadCount, unseenMissedCalls.length]);
 
-  // Listen to Service Worker notification clicks
+  // Global audio unlock & screen wake listeners
+  useEffect(() => {
+    installAudioUnlockListeners();
+    installWakeVisibilityListeners();
+
+    if (typeof BroadcastChannel === 'undefined') return;
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel('airhub-wake');
+      channel.onmessage = (evt: MessageEvent) => {
+        const msg = evt.data as { type?: string; kind?: string } | undefined;
+        if (msg?.type === 'AIRHUB_WAKE_ALERT') {
+          acquireWakeLock(`bc:${msg.kind || 'alert'}`);
+          window.setTimeout(() => releaseWakeLock(`bc:${msg.kind || 'alert'}`), 15_000);
+          unlockAudioEngine();
+        }
+      };
+    } catch {
+      channel = null;
+    }
+    return () => {
+      try {
+        channel?.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  // Automatically ask for Voice, Video & Alert permissions right after login if not yet granted
+  useEffect(() => {
+    if (!currentUser || !privateSettings) return;
+    if (startupPermCheckedUidRef.current === currentUser.uid) return;
+    startupPermCheckedUidRef.current = currentUser.uid;
+
+    let cancelled = false;
+    void checkMediaPermissionStatus().then((perm) => {
+      if (cancelled) return;
+      const bothUnknown = perm.camera === 'unknown' && perm.microphone === 'unknown';
+      let alreadyPromptedUnknown = false;
+      try {
+        alreadyPromptedUnknown =
+          localStorage.getItem(`airhub_startup_perm_done_${currentUser.uid}`) === '1';
+      } catch {
+        // ignore
+      }
+      if (bothUnknown && alreadyPromptedUnknown) return;
+
+      const missingMedia = perm.camera !== 'granted' || perm.microphone !== 'granted';
+      if (missingMedia) {
+        setMediaPrompt((prev) =>
+          prev ? prev : { mode: 'video', purpose: 'startup-setup' }
+        );
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, privateSettings?.uid]);
+
+  // Listen to Service Worker notification clicks & wake events
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     const onSwMessage = (evt: MessageEvent) => {
       const payload = evt.data as
         | { type?: string; data?: AirHubNotificationData; action?: string }
         | undefined;
-      if (!payload || payload.type !== 'AIRHUB_NOTIFICATION_CLICK' || !payload.data) return;
+      if (!payload) return;
+      if (payload.type === 'AIRHUB_WAKE_ALERT') {
+        acquireWakeLock('sw-wake');
+        window.setTimeout(() => releaseWakeLock('sw-wake'), 15_000);
+        unlockAudioEngine();
+        return;
+      }
+      if (payload.type !== 'AIRHUB_NOTIFICATION_CLICK' || !payload.data) return;
+      clearAlertTitleFlash();
       if (payload.action === 'mark-seen' && currentUser && payload.data.kind === 'missed-call') {
         markMissedCallsSeen(currentUser.uid, payload.data.missedCallIds);
         setUnseenMissedCalls(getUnseenMissedCalls(currentUser.uid));
+        return;
+      }
+      if (payload.action === 'answer' && payload.data.kind === 'call' && payload.data.callId) {
+        void handleRequestCallAccept(payload.data.callId);
+        return;
+      }
+      if (payload.action === 'decline' && payload.data.kind === 'call' && activeCall && currentUser) {
+        void leaveMultiCallSessionDoc(activeCall, currentUser.uid);
         return;
       }
       handleNotificationNavigation(payload.data);
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [currentUser?.uid]);
+  }, [currentUser?.uid, activeCall]);
 
   // Live Browser & PWA Push Notifications on incoming 1:1 & Group Messages
   useEffect(() => {
@@ -1747,8 +1834,8 @@ export default function App() {
         document.hasFocus();
 
       if (!viewingThisChat) {
+        const sender = mergedProfiles.find((p) => p.uid === m.senderId);
         if (notificationPrefs.messagePushEnabled) {
-          const sender = mergedProfiles.find((p) => p.uid === m.senderId);
           const body = m.attachment
             ? `Sent ${m.attachment.fileName}`
             : formatMessagePreviewText(m.text);
@@ -1759,7 +1846,7 @@ export default function App() {
               body: body || 'New message',
               tag: `airhub-msg-${m.senderId}`,
               renotify: true,
-              vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
+              vibrate: notificationPrefs.vibrationEnabled ? [160, 70, 160] : undefined,
               silent: !notificationPrefs.soundEnabled,
               data: {
                 kind: 'message',
@@ -1771,6 +1858,12 @@ export default function App() {
             handleNotificationNavigation
           );
         }
+        wakeDeviceForAlert({
+          title: sender?.displayName || 'New Encrypted Message',
+          kind: 'message',
+          vibrationEnabled: notificationPrefs.vibrationEnabled,
+          durationMs: 8000,
+        });
         playMessageNotificationChime(
           notificationPrefs.soundEnabled,
           notificationPrefs.vibrationEnabled
@@ -1797,8 +1890,8 @@ export default function App() {
         document.hasFocus();
 
       if (!viewingThisGroup) {
+        const grp = allGroups.find((g) => g.id === gm.groupId);
         if (notificationPrefs.groupPushEnabled) {
-          const grp = allGroups.find((g) => g.id === gm.groupId);
           const preview = gm.attachment
             ? `Sent ${gm.attachment.fileName}`
             : formatMessagePreviewText(gm.text);
@@ -1809,7 +1902,7 @@ export default function App() {
               body: preview || 'New group message',
               tag: `airhub-grp-${gm.groupId}`,
               renotify: true,
-              vibrate: notificationPrefs.vibrationEnabled ? [140, 60, 140] : undefined,
+              vibrate: notificationPrefs.vibrationEnabled ? [160, 70, 160] : undefined,
               silent: !notificationPrefs.soundEnabled,
               data: {
                 kind: 'group-message',
@@ -1821,6 +1914,12 @@ export default function App() {
             handleNotificationNavigation
           );
         }
+        wakeDeviceForAlert({
+          title: grp ? `${gm.senderName} · ${grp.name}` : gm.senderName,
+          kind: 'message',
+          vibrationEnabled: notificationPrefs.vibrationEnabled,
+          durationMs: 8000,
+        });
         playMessageNotificationChime(
           notificationPrefs.soundEnabled,
           notificationPrefs.vibrationEnabled
@@ -1841,7 +1940,7 @@ export default function App() {
     notificationPrefs,
   ]);
 
-  // High-priority Push Notification for incoming 1:1 & Group Calls
+  // High-priority Wake Alert & Push Notification for incoming 1:1 & Group Calls
   useEffect(() => {
     if (!currentUser || !activeCall || !remoteCallUser) return;
     const isIncoming =
@@ -1851,14 +1950,22 @@ export default function App() {
 
     if (!isIncoming) {
       void clearNotificationsByTag(`airhub-call-${activeCall.id}`);
+      releaseWakeLock('alert:call');
       return;
     }
 
     if (notifiedCallIdsRef.current.has(activeCall.id)) return;
     notifiedCallIdsRef.current.add(activeCall.id);
 
+    const callerTitle = activeCall.groupName || remoteCallUser.displayName;
+    wakeDeviceForAlert({
+      title: `Incoming ${activeCall.mode === 'video' ? 'Video' : 'Voice'} Call · ${callerTitle}`,
+      kind: 'call',
+      vibrationEnabled: notificationPrefs.vibrationEnabled,
+      durationMs: 35_000,
+    });
+
     if (notificationPrefs.callPushEnabled) {
-      const callerTitle = activeCall.groupName || remoteCallUser.displayName;
       void deliverPushNotification(
         {
           title: `Incoming ${activeCall.mode === 'video' ? 'Video' : 'Voice'} Call`,
@@ -1876,6 +1983,10 @@ export default function App() {
             section: 'calls',
             url: '/?section=calls',
           },
+          actions: [
+            { action: 'answer', title: 'Answer' },
+            { action: 'decline', title: 'Decline' },
+          ],
         },
         handleNotificationNavigation
       );
@@ -2237,7 +2348,15 @@ export default function App() {
     setMediaPrompt(null);
     if (!pending) return;
 
-    if (pending.purpose === 'start-call' && currentUser && privateSettings) {
+    if (pending.purpose === 'startup-setup' && currentUser) {
+      try {
+        localStorage.setItem(`airhub_startup_perm_done_${currentUser.uid}`, '1');
+      } catch {
+        // ignore
+      }
+      setShowPushBanner(getNotificationPermissionState() === 'default');
+      toast.success('Voice, video, and wake alerts are ready for calls');
+    } else if (pending.purpose === 'start-call' && currentUser && privateSettings) {
       const targetUid = pending.peerUid || activePeer?.uid;
       if (targetUid) {
         await startCallSessionDoc({
@@ -3184,6 +3303,7 @@ export default function App() {
         <Suspense fallback={null}>
           <MediaPermissionModal
             mode={mediaPrompt.mode}
+            startupSetup={mediaPrompt.purpose === 'startup-setup'}
             initialAudioId={selectedMediaDevices.audioDeviceId}
             initialVideoId={selectedMediaDevices.videoDeviceId}
             actionLabel={
@@ -3191,6 +3311,8 @@ export default function App() {
                 ? 'Start Call'
                 : mediaPrompt.purpose === 'accept-call'
                 ? 'Join Call'
+                : mediaPrompt.purpose === 'startup-setup'
+                ? 'Finish Setup'
                 : 'Save Device Choice'
             }
             onConfirm={(sel) => void handleConfirmMediaPermissions(sel)}

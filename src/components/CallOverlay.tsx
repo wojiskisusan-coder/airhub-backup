@@ -48,8 +48,10 @@ import {
   updateCallRelayDoc,
 } from '../lib/realtimeClient';
 import {
+  acquireWakeLock,
   loadNotificationPrefs,
   NotificationPrefs,
+  releaseWakeLock,
 } from '../lib/notificationEngine';
 import {
   playCallConnectedTone,
@@ -100,26 +102,43 @@ const RemoteVideoTile: React.FC<RemoteVideoTileProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [audioBlocked, setAudioBlocked] = useState(false);
 
+  const [, setTrackTick] = useState(0);
+  const videoTracks = peer.stream.getVideoTracks();
   const hasLiveVideo =
     peer.mediaVersion >= 0 &&
-    peer.stream.getVideoTracks().some((t) => t.readyState === 'live') &&
+    videoTracks.some((t) => t.readyState === 'live') &&
     (!peer.camMuted || peer.screenSharing);
 
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !peer.stream) return;
-    if (el.srcObject !== peer.stream) {
-      el.srcObject = peer.stream;
-    }
-    el.play()
-      .then(() => {
-        if (!el.muted) setAudioBlocked(false);
-      })
-      .catch(() => {
-        el.muted = true;
-        setAudioBlocked(true);
-        el.play().catch(() => {});
-      });
+    const stream = peer.stream;
+    if (!stream) return;
+
+    const refresh = () => {
+      setTrackTick((n) => n + 1);
+      if (el && el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      if (el) {
+        el.play()
+          .then(() => {
+            if (!el.muted) setAudioBlocked(false);
+          })
+          .catch(() => {
+            el.muted = true;
+            setAudioBlocked(true);
+            el.play().catch(() => {});
+          });
+      }
+    };
+
+    refresh();
+    stream.addEventListener('addtrack', refresh);
+    stream.addEventListener('removetrack', refresh);
+    return () => {
+      stream.removeEventListener('addtrack', refresh);
+      stream.removeEventListener('removetrack', refresh);
+    };
   }, [peer.stream, peer.mediaVersion]);
 
   const displayName = profile?.displayName || fallbackName;
@@ -304,6 +323,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   }, [call.relayOnly]);
 
   useEffect(() => {
+    const lockTag = `call:${call.id}`;
+    void acquireWakeLock(lockTag);
+    return () => {
+      void releaseWakeLock(lockTag);
+    };
+  }, [call.id]);
+
+  useEffect(() => {
     transportRef.current?.setCallActive(call.status === 'active');
   }, [call.status]);
 
@@ -417,6 +444,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     transport
       .start({
         callId: call.id,
+        roomToken: call.roomToken,
         myUid: currentUser.uid,
         participantIds,
         displayName: currentUser.displayName,

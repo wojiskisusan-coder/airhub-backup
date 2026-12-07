@@ -63,12 +63,53 @@ export type RealtimeEventHandler = (event: string, payload: unknown) => void;
 export class RealtimeClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
   private accountId: string | null = null;
   private handlers = new Set<RealtimeEventHandler>();
   private shouldReconnect = true;
   private onlineAccounts = new Set<string>();
   private consecutiveFailures = 0;
   private openedOnce = false;
+  private wakeListenersBound = false;
+
+  private ensureWakeListeners(): void {
+    if (this.wakeListenersBound || typeof window === 'undefined') return;
+    this.wakeListenersBound = true;
+    const reconnectIfNeeded = () => {
+      if (!this.shouldReconnect || !this.accountId) return;
+      if (navigator.onLine === false) return;
+      if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+        this.consecutiveFailures = 0;
+        this.connect(this.accountId);
+      } else if (this.ws.readyState === WebSocket.OPEN) {
+        this.send('presence:ping', { ts: Date.now() });
+      }
+    };
+    window.addEventListener('online', reconnectIfNeeded);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        reconnectIfNeeded();
+      }
+    });
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.send('presence:ping', { ts: Date.now() });
+      }
+    }, 25_000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
 
   isConnected(): boolean {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
@@ -82,6 +123,7 @@ export class RealtimeClient {
   connect(accountId?: string): void {
     if (accountId) this.accountId = accountId;
     this.shouldReconnect = true;
+    this.ensureWakeListeners();
 
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       if (this.ws.readyState === WebSocket.OPEN && this.accountId) {
@@ -105,6 +147,7 @@ export class RealtimeClient {
       openedThisAttempt = true;
       this.openedOnce = true;
       this.consecutiveFailures = 0;
+      this.startHeartbeat();
       if (this.accountId) {
         this.send('presence:hello', { accountId: this.accountId });
       }
@@ -114,6 +157,7 @@ export class RealtimeClient {
     ws.onmessage = (evt) => {
       try {
         const parsed = JSON.parse(evt.data as string) as { event: string; payload: unknown };
+        if (parsed.event === 'pong') return;
         if (parsed.event === 'presence:update') {
           const list = (parsed.payload as { onlineAccounts?: unknown })?.onlineAccounts;
           if (Array.isArray(list)) {
@@ -131,6 +175,7 @@ export class RealtimeClient {
     };
 
     ws.onclose = () => {
+      this.stopHeartbeat();
       this.onlineAccounts.clear();
       this.emitLocal('ws:disconnected', { connected: false });
       if (!this.shouldReconnect) return;
@@ -182,6 +227,7 @@ export class RealtimeClient {
 
   disconnect(): void {
     this.shouldReconnect = false;
+    this.stopHeartbeat();
     this.onlineAccounts.clear();
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
     if (this.ws) {

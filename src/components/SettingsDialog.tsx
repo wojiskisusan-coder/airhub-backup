@@ -918,7 +918,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <Music className="w-3.5 h-3.5 text-primary" />
-                  <span>Call &amp; Message Alerts</span>
+                  <span>Call &amp; Message Alerts (Airhub Chime + Glass Chime)</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <button
@@ -1003,7 +1003,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       void clearCustomRingtone(me.uid).then(() => {
                         setStoredRingtoneName('');
                         updateNotifPref({
-                          ringtonePreset: 'classic-bell',
+                          ringtonePreset: 'glass-chime',
                           customRingtoneName: undefined,
                         });
                         toast.success('Removed custom device ringtone');
